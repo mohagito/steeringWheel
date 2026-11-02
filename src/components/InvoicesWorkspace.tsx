@@ -202,13 +202,16 @@ export default function InvoicesWorkspace({
 
     // 1. Invoices from primary Firestore invoices collection
     invoices.forEach(inv => {
-      if (isDeleted(inv.id, inv.invoiceNumber)) return;
+      const cleanId = (inv.id || "").trim();
+      const cleanNum = (inv.invoiceNumber || "").trim().toUpperCase();
+      if (!cleanId || isDeleted(cleanId, cleanNum)) return;
+      if (seenIds.has(cleanId) || (cleanNum && seenNumbers.has(cleanNum))) return;
 
       let sourceType: InvoiceSourceType = inv.sourceType || "RAW_MATERIAL";
       let targetStock: "Stock 1" | "Stock 2" | "Stock 3" = inv.targetStock || "Stock 1";
 
       const noteUp = (inv.notes || "").toUpperCase();
-      const invNumUp = (inv.invoiceNumber || "").toUpperCase();
+      const invNumUp = cleanNum;
 
       if (sourceType === "RAW_MATERIAL") {
         if (noteUp.includes("RED CAGE") || noteUp.includes("RETURN_ZDF_RED_CAGE") || invNumUp.includes("RED_CAGE")) {
@@ -220,10 +223,22 @@ export default function InvoicesWorkspace({
         }
       }
 
-      seenIds.add(inv.id);
-      seenNumbers.add(inv.invoiceNumber.toUpperCase());
+      seenIds.add(cleanId);
+      if (cleanNum) seenNumbers.add(cleanNum);
+
+      // If this invoice originated from a synthesized transaction/delivery record (e.g., trans-inv-... or deliv-inv-...)
+      // and its invoiceNumber was later modified, also mark the original synthesized key as seen so it is not re-synthesized
+      if (cleanId.startsWith("trans-inv-")) {
+        const origTransInvNum = cleanId.slice("trans-inv-".length).trim().toUpperCase();
+        if (origTransInvNum) seenNumbers.add(origTransInvNum);
+      } else if (cleanId.startsWith("deliv-inv-")) {
+        const origDelivId = cleanId.slice("deliv-inv-".length).trim();
+        if (origDelivId) seenIds.add(origDelivId);
+      }
+
       result.push({
         ...inv,
+        id: cleanId,
         sourceType,
         targetStock
       });
@@ -232,17 +247,21 @@ export default function InvoicesWorkspace({
     // 2. Synthesize Return ZDF records from deliveries collection for end-to-end traceability
     if (deliveries && deliveries.length > 0) {
       deliveries.forEach(deliv => {
+        const cleanDelivId = (deliv.id || "").trim();
+        const synthId = `deliv-inv-${cleanDelivId}`;
         const invNum = (deliv.invoiceNumber || "").trim().toUpperCase();
-        if (isDeleted(deliv.id, invNum) || isDeleted(`deliv-inv-${deliv.id}`, invNum)) return;
+        if (!cleanDelivId || isDeleted(cleanDelivId, invNum) || isDeleted(synthId, invNum)) return;
+        if (seenIds.has(cleanDelivId) || seenIds.has(synthId) || (invNum && seenNumbers.has(invNum))) return;
 
         const delivType = ((deliv as any).deliveryType || "").toUpperCase();
         const notes = (deliv.notes || "").toUpperCase();
         const isRedCage = delivType.includes("RED_CAGE") || notes.includes("RED CAGE");
         const isPrecosido = delivType.includes("PRECOSIDO") && (notes.includes("RETURN ZDF") || notes.includes("RETURN ZF") || delivType.includes("RETURN_ZDF"));
 
-        if ((isRedCage || isPrecosido || notes.includes("RETURN ZDF") || notes.includes("RETURN ZF")) && invNum && !seenNumbers.has(invNum)) {
+        if ((isRedCage || isPrecosido || notes.includes("RETURN ZDF") || notes.includes("RETURN ZF")) && invNum) {
           seenNumbers.add(invNum);
-          seenIds.add(deliv.id);
+          seenIds.add(cleanDelivId);
+          seenIds.add(synthId);
 
           const targetStock: "Stock 2" | "Stock 3" = isRedCage ? "Stock 3" : "Stock 2";
           const sourceType: InvoiceSourceType = isRedCage ? "RETURN_ZDF_RED_CAGE" : "RETURN_ZDF_PRECOSIDO";
@@ -250,7 +269,7 @@ export default function InvoicesWorkspace({
           const rawItems = (deliv as any).items as any[];
           const items: ScannedInvoiceBox[] = Array.isArray(rawItems) && rawItems.length > 0
             ? rawItems.map((it, idx) => ({
-                id: it.id || `box-${deliv.id}-${idx + 1}`,
+                id: it.id || `box-${cleanDelivId}-${idx + 1}`,
                 reference: it.reference || deliv.reference,
                 expectedQty: it.quantity || deliv.quantity || 1,
                 quantity: it.quantity || deliv.quantity || 1,
@@ -262,7 +281,7 @@ export default function InvoicesWorkspace({
                 notes: it.notes || ""
               }))
             : [{
-                id: `box-${deliv.id}-1`,
+                id: `box-${cleanDelivId}-1`,
                 reference: deliv.reference || "RED_CAGE",
                 expectedQty: deliv.quantity || 1,
                 quantity: deliv.quantity || 1,
@@ -274,7 +293,7 @@ export default function InvoicesWorkspace({
               }];
 
           result.push({
-            id: `deliv-inv-${deliv.id}`,
+            id: synthId,
             invoiceNumber: deliv.invoiceNumber,
             operator: deliv.operatorName || (deliv as any).registeredBy || "Manager",
             createdAt: (deliv as any).createdAt || deliv.timestamp || new Date().toISOString(),
@@ -298,9 +317,15 @@ export default function InvoicesWorkspace({
       const zdfTransMap = new Map<string, InventoryTransaction[]>();
       transactions.forEach(t => {
         const invNum = (t.invoiceNumber || "").trim().toUpperCase();
+        const synthId = `trans-inv-${invNum}`;
         const notes = (t.notes || "").toUpperCase();
         const move = (t.movementType || "").toUpperCase();
-        if ((notes.includes("RETURN ZDF") || notes.includes("RETURN ZF") || move.includes("STOCK 3 IN")) && invNum && !seenNumbers.has(invNum)) {
+        if (
+          (notes.includes("RETURN ZDF") || notes.includes("RETURN ZF") || move.includes("STOCK 3 IN")) &&
+          invNum &&
+          !seenNumbers.has(invNum) &&
+          !seenIds.has(synthId)
+        ) {
           if (!zdfTransMap.has(invNum)) {
             zdfTransMap.set(invNum, []);
           }
@@ -309,8 +334,10 @@ export default function InvoicesWorkspace({
       });
 
       zdfTransMap.forEach((transList, invNum) => {
-        if (!seenNumbers.has(invNum) && !isDeleted(`trans-inv-${invNum}`, invNum)) {
+        const synthId = `trans-inv-${invNum}`;
+        if (!seenNumbers.has(invNum) && !seenIds.has(synthId) && !isDeleted(synthId, invNum)) {
           seenNumbers.add(invNum);
+          seenIds.add(synthId);
           const first = transList[0];
           const isRedCage = transList.some(t => (t.notes || "").toUpperCase().includes("RED CAGE") || t.stock === "Stock 3" || t.destinationStock === "Stock 3");
           const targetStock: "Stock 2" | "Stock 3" = isRedCage ? "Stock 3" : "Stock 2";
@@ -329,7 +356,7 @@ export default function InvoicesWorkspace({
           }));
 
           result.push({
-            id: `trans-inv-${invNum}`,
+            id: synthId,
             invoiceNumber: invNum,
             operator: first.operatorName || "Operator",
             createdAt: first.timestamp,
