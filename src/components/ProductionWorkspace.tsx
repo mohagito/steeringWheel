@@ -28,6 +28,22 @@ interface ProductionWorkspaceProps {
     updatedData: { date: string; reference: string; quantity: number; notes?: string }, 
     reason?: string
   ) => Promise<void>;
+  onUpdateProductionBatch?: (
+    updates: {
+      productionId: string;
+      updatedData: { date: string; reference: string; quantity: number; notes?: string };
+      oldData?: Production;
+    }[],
+    reason?: string
+  ) => Promise<void>;
+}
+
+interface DayEditEntry {
+  id: string;
+  original: Production;
+  reference: string;
+  quantity: string;
+  notes: string;
 }
 
 interface ProductionRow {
@@ -42,7 +58,8 @@ export default function ProductionWorkspace({
   currentUser,
   onSubmitProduction,
   onDeleteProduction,
-  onUpdateProduction
+  onUpdateProduction,
+  onUpdateProductionBatch
 }: ProductionWorkspaceProps) {
   // Default to today's date in Morocco (Africa/Casablanca)
   const getTodayString = () => {
@@ -66,7 +83,7 @@ export default function ProductionWorkspace({
   const [searchQuery, setSearchQuery] = useState("");
   const [dateFilter, setDateFilter] = useState(""); // empty means no filter
 
-  // Edit record state
+  // Edit record state (single entry)
   const [editingProduction, setEditingProduction] = useState<Production | null>(null);
   const [editDate, setEditDate] = useState("");
   const [editReference, setEditReference] = useState("");
@@ -75,6 +92,146 @@ export default function ProductionWorkspace({
   const [editReason, setEditReason] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState("");
+
+  // General Edit state (entire day selection)
+  const [editingDayOriginalDate, setEditingDayOriginalDate] = useState<string | null>(null);
+  const [editingDayDate, setEditingDayDate] = useState("");
+  const [editingDayEntries, setEditingDayEntries] = useState<DayEditEntry[]>([]);
+  const [editingDayReason, setEditingDayReason] = useState("");
+  const [savingDayEdit, setSavingDayEdit] = useState(false);
+  const [dayEditError, setDayEditError] = useState("");
+
+  const handleOpenDayEdit = (date: string, items: Production[]) => {
+    setEditingDayOriginalDate(date);
+    setEditingDayDate(date);
+    setEditingDayEntries(
+      items.map((p) => ({
+        id: p.id,
+        original: p,
+        reference: p.reference,
+        quantity: p.quantity.toString(),
+        notes: p.notes || ""
+      }))
+    );
+    setEditingDayReason("");
+    setDayEditError("");
+  };
+
+  const handleCloseDayEdit = () => {
+    setEditingDayOriginalDate(null);
+    setEditingDayDate("");
+    setEditingDayEntries([]);
+    setEditingDayReason("");
+    setSavingDayEdit(false);
+    setDayEditError("");
+  };
+
+  const handleDayEntryChange = (id: string, field: "reference" | "quantity" | "notes", value: string) => {
+    setEditingDayEntries((prev) =>
+      prev.map((entry) => (entry.id === id ? { ...entry, [field]: value } : entry))
+    );
+  };
+
+  const handleSaveDayEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDayOriginalDate || (!onUpdateProductionBatch && !onUpdateProduction)) return;
+    setDayEditError("");
+
+    if (!editingDayDate) {
+      setDayEditError("Please specify a valid production date.");
+      return;
+    }
+
+    const updatesToApply: {
+      productionId: string;
+      updatedData: { date: string; reference: string; quantity: number; notes?: string };
+      oldData: Production;
+    }[] = [];
+
+    for (let i = 0; i < editingDayEntries.length; i++) {
+      const entry = editingDayEntries[i];
+      const cleanRef = (entry.reference || "").trim().toUpperCase();
+      if (!cleanRef) {
+        setDayEditError(`Entry #${i + 1}: Please select a valid reference.`);
+        return;
+      }
+
+      const qty = parseInt(entry.quantity, 10);
+      if (isNaN(qty) || qty <= 0) {
+        setDayEditError(`Entry #${i + 1} (${cleanRef}): Please enter a valid quantity greater than 0.`);
+        return;
+      }
+
+      const cleanNotes = entry.notes.trim();
+      const origRef = (entry.original.reference || "").trim().toUpperCase();
+      const origNotes = (entry.original.notes || "").trim();
+
+      const hasChanged =
+        editingDayDate !== entry.original.date ||
+        cleanRef !== origRef ||
+        qty !== entry.original.quantity ||
+        cleanNotes !== origNotes;
+
+      if (hasChanged) {
+        updatesToApply.push({
+          productionId: entry.id,
+          updatedData: {
+            date: editingDayDate,
+            reference: cleanRef,
+            quantity: qty,
+            notes: cleanNotes || undefined
+          },
+          oldData: entry.original
+        });
+      }
+    }
+
+    if (updatesToApply.length === 0) {
+      handleCloseDayEdit();
+      return;
+    }
+
+    const defaultReason =
+      editingDayDate !== editingDayOriginalDate
+        ? `General day edit: moved date ${editingDayOriginalDate} -> ${editingDayDate}`
+        : `General day edit for ${editingDayOriginalDate}`;
+    const finalReason = editingDayReason.trim() || defaultReason;
+
+    setSavingDayEdit(true);
+    try {
+      if (onUpdateProductionBatch) {
+        await onUpdateProductionBatch(updatesToApply, finalReason);
+      } else if (onUpdateProduction) {
+        for (const u of updatesToApply) {
+          await onUpdateProduction(u.productionId, u.updatedData, finalReason);
+        }
+      }
+
+      // Ensure the destination date group is expanded so the user immediately sees the updated records
+      if (editingDayDate !== editingDayOriginalDate) {
+        setExpandedDates((prev) => {
+          const next = new Set(prev);
+          next.add(editingDayDate);
+          return next;
+        });
+      }
+
+      Swal.fire({
+        title: "Day Records Updated",
+        text: `Updated ${updatesToApply.length} ${updatesToApply.length === 1 ? "record" : "records"} for ${editingDayDate}.`,
+        icon: "success",
+        timer: 1800,
+        showConfirmButton: false
+      });
+
+      handleCloseDayEdit();
+    } catch (err: any) {
+      console.error("Failed to batch update day productions:", err);
+      setDayEditError(err?.message || "Failed to update day records.");
+    } finally {
+      setSavingDayEdit(false);
+    }
+  };
 
   const handleOpenEdit = (p: Production) => {
     setEditingProduction(p);
@@ -852,12 +1009,26 @@ export default function ProductionWorkspace({
                         </div>
                       </div>
 
-                      {/* Right: Total PCS Consumed for this Day */}
+                      {/* Right: Total PCS Consumed for this Day + General Edit Day */}
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="text-[10px] font-mono text-slate-400 uppercase hidden sm:inline">Total:</span>
                         <span className="font-mono font-bold text-xs text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
                           {group.totalQuantity.toLocaleString()} pcs
                         </span>
+                        {(onUpdateProductionBatch || onUpdateProduction) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenDayEdit(group.date, group.items);
+                            }}
+                            className="px-2 py-1 text-[11px] font-mono font-bold text-slate-600 hover:text-blue-700 bg-white hover:bg-blue-50 border border-slate-200 hover:border-blue-200 rounded-lg transition-colors flex items-center gap-1 cursor-pointer shadow-2xs"
+                            title={`Edit all ${group.items.length} records for ${group.date}`}
+                          >
+                            <Edit2 className="w-3 h-3" />
+                            <span className="hidden sm:inline">Edit Day</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1118,6 +1289,234 @@ export default function ProductionWorkspace({
                       <>
                         <CheckCircle className="w-3.5 h-3.5" />
                         <span>Save Changes</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* General Day Edit Modal (Edit Entire Day Selection) */}
+      <AnimatePresence>
+        {editingDayOriginalDate && (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              className="bg-white border border-slate-200 rounded-3xl shadow-2xl max-w-2xl w-full max-h-[90vh] overflow-hidden flex flex-col"
+            >
+              {/* Modal Header */}
+              <div className="p-5 sm:p-6 bg-slate-50 border-b border-slate-100 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-blue-100 text-blue-700 flex items-center justify-center shadow-xs">
+                    <Calendar className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 font-mono">
+                      Edit Day Selection ({editingDayOriginalDate})
+                    </h3>
+                    <p className="text-xs text-slate-500 font-mono mt-0.5">
+                      Modify the shared date and adjust all {editingDayEntries.length} {editingDayEntries.length === 1 ? "record" : "records"} for this day.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseDayEdit}
+                  className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 rounded-xl transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Modal Body Form */}
+              <form onSubmit={handleSaveDayEdit} className="flex flex-col flex-1 min-h-0">
+                <div className="p-5 sm:p-6 space-y-4 overflow-y-auto flex-1">
+                  {dayEditError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <p className="font-medium">{dayEditError}</p>
+                    </div>
+                  )}
+
+                  {/* Shared Date for Entire Day */}
+                  <div className="p-3.5 bg-blue-50/50 border border-blue-100 rounded-2xl space-y-2">
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wider font-mono">
+                      Production Date (Applies to All {editingDayEntries.length} {editingDayEntries.length === 1 ? "Entry" : "Entries"})
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <Calendar className="absolute left-3 top-2.5 w-4 h-4 text-slate-400" />
+                        <input
+                          type="date"
+                          value={editingDayDate}
+                          onChange={(e) => setEditingDayDate(e.target.value)}
+                          className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600 font-semibold text-slate-900"
+                          required
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDayDate(getYesterdayString())}
+                        className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 rounded-xl text-[11px] font-bold transition-all cursor-pointer border border-slate-200"
+                      >
+                        Yesterday
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDayDate(getTodayString())}
+                        className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 rounded-xl text-[11px] font-bold transition-all cursor-pointer border border-slate-200"
+                      >
+                        Today
+                      </button>
+                    </div>
+                    {editingDayDate && editingDayDate !== editingDayOriginalDate && (
+                      <div className="text-[11px] font-mono text-blue-700 font-semibold flex items-center gap-1.5 pt-0.5">
+                        <span>Moving entire day:</span>
+                        <span className="line-through text-slate-400">{editingDayOriginalDate}</span>
+                        <span>→</span>
+                        <span className="px-1.5 py-0.5 bg-blue-100 rounded text-blue-800">{editingDayDate}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* All Records in this Day */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider font-mono">
+                        Day Entries ({editingDayEntries.length})
+                      </span>
+                      {(() => {
+                        const origTotal = editingDayEntries.reduce((s, e) => s + (e.original.quantity || 0), 0);
+                        const newTotal = editingDayEntries.reduce((s, e) => {
+                          const q = parseInt(e.quantity, 10);
+                          return s + (isNaN(q) ? 0 : q);
+                        }, 0);
+                        const diff = newTotal - origTotal;
+                        return (
+                          <div className="text-[11px] font-mono font-bold text-slate-600 flex items-center gap-2">
+                            <span>Total: <strong className="text-blue-700">{newTotal.toLocaleString()} pcs</strong></span>
+                            {diff !== 0 && (
+                              <span className={diff > 0 ? "text-emerald-600" : "text-rose-600"}>
+                                ({diff > 0 ? "+" : ""}{diff.toLocaleString()})
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {editingDayEntries.map((entry, idx) => {
+                        const parsedQty = parseInt(entry.quantity, 10);
+                        const qtyDiff = !isNaN(parsedQty) ? parsedQty - entry.original.quantity : 0;
+                        return (
+                          <div
+                            key={entry.id}
+                            className="p-3 bg-slate-50/80 border border-slate-200/80 rounded-xl space-y-2"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-[10px] font-mono font-bold text-slate-500">
+                                #{idx + 1} • Logged by {entry.original.operatorName}
+                              </span>
+                              {qtyDiff !== 0 && (
+                                <span className={`text-[10px] font-mono font-bold ${qtyDiff > 0 ? "text-emerald-600" : "text-rose-600"}`}>
+                                  {qtyDiff > 0 ? "+" : ""}{qtyDiff} PCS (orig: {entry.original.quantity})
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-12 gap-2 items-start">
+                              <div className="col-span-12 sm:col-span-5">
+                                <label className="block text-[9px] font-bold text-slate-400 uppercase mb-1 font-mono">
+                                  Reference
+                                </label>
+                                <CustomReferenceSelect
+                                  references={references}
+                                  value={entry.reference}
+                                  onChange={(val) => handleDayEntryChange(entry.id, "reference", val)}
+                                  placeholder="Select reference..."
+                                  required
+                                  size="sm"
+                                />
+                              </div>
+
+                              <div className="col-span-5 sm:col-span-3">
+                                <label className="block text-[9px] font-bold text-slate-400 uppercase mb-1 font-mono">
+                                  Qty (PCS)
+                                </label>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  value={entry.quantity}
+                                  onChange={(e) => handleDayEntryChange(entry.id, "quantity", e.target.value)}
+                                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600 font-mono font-bold text-slate-900"
+                                  required
+                                />
+                              </div>
+
+                              <div className="col-span-7 sm:col-span-4">
+                                <label className="block text-[9px] font-bold text-slate-400 uppercase mb-1 font-mono">
+                                  Notes
+                                </label>
+                                <input
+                                  type="text"
+                                  placeholder="Notes..."
+                                  value={entry.notes}
+                                  onChange={(e) => handleDayEntryChange(entry.id, "notes", e.target.value)}
+                                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600 text-slate-800"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Reason for Modification */}
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                      Reason for Modification (Audit Trail)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Corrected production date for shift log"
+                      value={editingDayReason}
+                      onChange={(e) => setEditingDayReason(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600 focus:bg-white text-slate-800"
+                    />
+                  </div>
+                </div>
+
+                {/* Footer Buttons */}
+                <div className="p-4 sm:px-6 border-t border-slate-100 bg-slate-50/70 flex items-center justify-end gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCloseDayEdit}
+                    disabled={savingDayEdit}
+                    className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 hover:bg-slate-200/60 rounded-xl transition-all cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingDayEdit}
+                    className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
+                  >
+                    {savingDayEdit ? (
+                      <>
+                        <RotateCcw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Saving All...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle className="w-3.5 h-3.5" />
+                        <span>Save Day Changes</span>
                       </>
                     )}
                   </button>

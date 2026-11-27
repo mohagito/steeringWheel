@@ -1641,6 +1641,152 @@ export async function executeProtectedUpdateProduction(
 }
 
 /**
+ * 8b-2. Batch Update / Modify an Entire Day's Production Entries (date, references, quantities, notes)
+ */
+export async function executeProtectedUpdateProductionBatch(
+  updates: {
+    productionId: string;
+    updatedData: { date: string; reference: string; quantity: number; notes?: string };
+    oldData?: Production;
+    isDailyProduction?: boolean;
+  }[],
+  operatorName: string,
+  reason = ""
+) {
+  if (!updates || updates.length === 0) return;
+
+  const dailyUpdates = updates.filter((u) => u.isDailyProduction);
+  const standardUpdates = updates.filter((u) => !u.isDailyProduction);
+
+  // 1. Update isolated daily_productions entries
+  for (const item of dailyUpdates) {
+    await executeProtectedUpdateDailyProduction(
+      item.productionId,
+      item.updatedData,
+      operatorName,
+      reason
+    );
+  }
+
+  // 2. Atomically update standard productions entries (chunked by 40 to stay within Firestore limits)
+  if (standardUpdates.length === 0) return;
+
+  const CHUNK_SIZE = 40;
+  for (let start = 0; start < standardUpdates.length; start += CHUNK_SIZE) {
+    const chunk = standardUpdates.slice(start, start + CHUNK_SIZE);
+    const timestamp = new Date().toISOString();
+    const deltas: ProtectedStockDelta[] = [];
+    const transactions: any[] = [];
+    const docUpdates: { id: string; payload: Record<string, any> }[] = [];
+
+    for (let idx = 0; idx < chunk.length; idx++) {
+      const item = chunk[idx];
+      let oldProd = item.oldData;
+      if (!oldProd) {
+        const snap = await getDoc(doc(db, "productions", item.productionId));
+        if (snap.exists()) {
+          oldProd = snap.data() as Production;
+        }
+      }
+      if (!oldProd) {
+        throw new Error(`Production record not found (${item.productionId})`);
+      }
+
+      const oldQty = oldProd.quantity || 0;
+      const newQty = item.updatedData.quantity;
+      const oldRef = (oldProd.reference || "").trim().toUpperCase();
+      const newRef = item.updatedData.reference.trim().toUpperCase();
+      const oldDate = oldProd.date || "";
+      const newDate = item.updatedData.date;
+
+      const isDirectStock3 =
+        oldProd.notes?.includes("Stock 3") ||
+        oldProd.id.startsWith("prod-val-") ||
+        oldProd.id.startsWith("prod-sheet-");
+
+      if (oldRef === newRef) {
+        const delta = newQty - oldQty;
+        if (delta !== 0) {
+          deltas.push(
+            isDirectStock3
+              ? { reference: newRef, delta3: delta }
+              : { reference: newRef, delta2: -delta, delta3: delta }
+          );
+        }
+      } else {
+        deltas.push(
+          isDirectStock3
+            ? { reference: oldRef, delta3: -oldQty }
+            : { reference: oldRef, delta2: oldQty, delta3: -oldQty }
+        );
+        deltas.push(
+          isDirectStock3
+            ? { reference: newRef, delta3: newQty }
+            : { reference: newRef, delta2: -newQty, delta3: newQty }
+        );
+      }
+
+      const historyEntry = {
+        action: "EDIT",
+        oldQty,
+        newQty,
+        delta: newQty - oldQty,
+        modifiedBy: operatorName,
+        timestamp: Date.now() + idx,
+        reason:
+          reason ||
+          (oldDate !== newDate
+            ? `Day batch edit: moved date ${oldDate} -> ${newDate}`
+            : "Operator modified daily production batch")
+      };
+
+      const existingHistory = oldProd.changeHistory || [];
+
+      docUpdates.push({
+        id: item.productionId,
+        payload: cleanDocData({
+          date: newDate,
+          reference: newRef,
+          quantity: newQty,
+          notes: item.updatedData.notes || "",
+          status: "edited",
+          changeHistory: [...existingHistory, historyEntry]
+        })
+      });
+
+      const dateChangeNote = oldDate !== newDate ? ` [Date: ${oldDate} → ${newDate}]` : "";
+      const transId = `trans-edit-day-${Date.now()}-${start + idx}-${Math.random().toString(36).slice(2, 6)}`;
+      transactions.push({
+        id: transId,
+        reference: newRef,
+        movementType: "STOCK 2 OUT / STOCK 3 IN",
+        stock: "Stock 2 -> Stock 3",
+        quantity: newQty,
+        operatorName: `${operatorName} (Day Edit)`,
+        timestamp,
+        notes: `Day Batch Edit ${oldRef} (${oldQty} PCS) → ${newRef} (${newQty} PCS)${dateChangeNote}.${reason ? ` Reason: ${reason}` : ""}`
+      });
+    }
+
+    const idempotencyKey = `edit-prod-batch-${operatorName}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    await executeProtectedStockOperation({
+      operationType: "PRODUCTION_UPDATE",
+      deltas,
+      operatorName,
+      idempotencyKey,
+      clampToZeroOnNegative: true,
+      transactions,
+      additionalWrites: (transaction) => {
+        for (const u of docUpdates) {
+          transaction.update(doc(db, "productions", u.id), u.payload);
+        }
+      }
+    });
+  }
+}
+
+/**
  * 8c. Delete an Entire Batch of Production Entries (e.g. from a Daily Drag Intake)
  */
 export async function executeProtectedDeleteBatch(

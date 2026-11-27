@@ -44,6 +44,7 @@ import {
   executeProtectedUpdateScrap,
   executeProtectedDeleteProduction,
   executeProtectedUpdateProduction,
+  executeProtectedUpdateProductionBatch,
   executeProtectedDeleteDelivery,
   executeProtectedUpdateDelivery,
   executeProtectedApproveInvoice,
@@ -600,6 +601,24 @@ export default function App() {
     } else {
       await executeProtectedUpdateProduction(productionId, updatedData, currentUser.fullName, reason);
     }
+  };
+
+  // Action: Batch modify an entire day's production entries (Protected)
+  const handleUpdateProductionBatch = async (
+    updates: {
+      productionId: string;
+      updatedData: { date: string; reference: string; quantity: number; notes?: string };
+      oldData?: Production;
+    }[],
+    reason?: string
+  ) => {
+    if (!currentUser) throw new Error("No authenticated user session.");
+    const dailyIds = new Set(dailyProductions.map(dp => dp.id));
+    const enriched = updates.map(u => ({
+      ...u,
+      isDailyProduction: dailyIds.has(u.productionId)
+    }));
+    await executeProtectedUpdateProductionBatch(enriched, currentUser.fullName, reason);
   };
 
   // Dedicated Daily Production handlers (Isolated to daily_productions collection)
@@ -1794,6 +1813,7 @@ export default function App() {
                   onSubmitProduction={handleSubmitProduction}
                   onDeleteProduction={handleDeleteProduction}
                   onUpdateProduction={handleUpdateProduction}
+                  onUpdateProductionBatch={handleUpdateProductionBatch}
                 />
               )}
 
