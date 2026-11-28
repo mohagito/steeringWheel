@@ -1,11 +1,13 @@
 import {
   doc,
   getDoc,
+  getDocFromServer,
   setDoc,
   deleteDoc,
   runTransaction,
   collection,
   getDocs,
+  getDocsFromServer,
   serverTimestamp,
   query,
   where,
@@ -115,64 +117,90 @@ export const INITIAL_BEZEL_SEEDS: Omit<BezelReference, "createdAt" | "updatedAt"
 
 /**
  * Seeds and synchronizes official Bezel references.
- * Cleans up temporary placeholder seeds if present.
+ * Strictly reads from the authoritative Firestore server (never trusts an empty local cache)
+ * and NEVER overwrites stock1, stock2, or totalStock with zero.
  */
 export async function seedBezelReferencesIfEmpty(): Promise<boolean> {
   try {
-    const snap = await getDocs(collection(db, "bezel_references"));
-    const existingIds = new Set(snap.docs.map((d) => d.id));
+    // Must read directly from the Firestore server so an empty or offline local IndexedDB cache
+    // can never trick the app into thinking bezel_references is empty.
+    const snap = await getDocsFromServer(collection(db, "bezel_references"));
+    const existingDocsMap = new Map(snap.docs.map((d) => [d.id, d]));
     const now = new Date().toISOString();
     let modified = false;
 
-    // Delete temporary dummy seeds if any were seeded previously
-    const dummyIds = ["BZ-F150-L", "BZ-F150-R", "BZ-V363-U", "BZ-V363-D"];
-    for (const d of snap.docs) {
-      if (dummyIds.includes(d.id)) {
-        await deleteDoc(d.ref);
-        modified = true;
-      }
-    }
-
-    // Ensure all 3 official references exist
     for (const seed of INITIAL_BEZEL_SEEDS) {
-      if (!existingIds.has(seed.id)) {
+      const existingDoc = existingDocsMap.get(seed.id);
+      if (existingDoc) {
+        // Document exists on server: NEVER touch stock1, stock2, or totalStock.
+        // Only patch static catalog metadata if missing.
+        const data = existingDoc.data();
+        if (!data.client || data.description !== seed.description || data.price !== seed.price) {
+          await setDoc(
+            existingDoc.ref,
+            cleanData({
+              id: seed.id,
+              code: seed.code,
+              description: seed.description,
+              client: seed.client,
+              price: seed.price,
+              active: true
+            }),
+            { merge: true }
+          );
+          modified = true;
+        }
+      } else {
+        // Double-check bezel_operations on the server before creating a new reference doc
+        // so that if operations exist, stock is recovered from the latest operation rather than 0.
+        const opsQ = query(
+          collection(db, "bezel_operations"),
+          where("reference", "==", seed.id)
+        );
+        const opsSnap = await getDocsFromServer(opsQ);
+        let initialS1 = 0;
+        let initialS2 = 0;
+        if (!opsSnap.empty) {
+          const ops = opsSnap.docs
+            .map((d) => d.data() as BezelOperation)
+            .filter((o) => o.status !== "reversed");
+          ops.sort((a: any, b: any) => {
+            const sa = a.serverTimestamp?.seconds || 0;
+            const sb = b.serverTimestamp?.seconds || 0;
+            if (sa !== sb) return sb - sa;
+            return String(b.timestamp || "").localeCompare(String(a.timestamp || ""));
+          });
+          if (ops.length > 0) {
+            initialS1 = typeof ops[0].stock1After === "number" ? ops[0].stock1After : 0;
+            initialS2 = typeof ops[0].stock2After === "number" ? ops[0].stock2After : 0;
+          }
+        }
+
         const refDoc = doc(db, "bezel_references", seed.id);
         await setDoc(
           refDoc,
           cleanData({
-            ...seed,
-            totalStock: seed.stock1 + seed.stock2,
+            id: seed.id,
+            code: seed.code,
+            description: seed.description,
+            client: seed.client,
+            price: seed.price,
+            stock1: initialS1,
+            stock2: initialS2,
+            totalStock: initialS1 + initialS2,
+            active: true,
             createdAt: now,
-            updatedAt: now,
-            createdBy: "SYSTEM_INIT",
-            serverTimestamp: serverTimestamp()
-          })
+            updatedAt: now
+          }),
+          { merge: true }
         );
         modified = true;
-      } else {
-        // Update client and description if missing
-        const existingDoc = snap.docs.find((d) => d.id === seed.id);
-        if (existingDoc) {
-          const data = existingDoc.data();
-          if (!data.client || data.description !== seed.description || data.price !== seed.price) {
-            await setDoc(
-              existingDoc.ref,
-              cleanData({
-                description: seed.description,
-                client: seed.client,
-                price: seed.price,
-                updatedAt: now
-              }),
-              { merge: true }
-            );
-            modified = true;
-          }
-        }
       }
     }
     return modified;
   } catch (err) {
-    console.warn("[BezelService] Seeding check error:", err);
+    // If offline or server read fails, abort silently and never overwrite any reference document
+    console.warn("[BezelService] Seeding check skipped (server unreachable):", err);
     return false;
   }
 }
