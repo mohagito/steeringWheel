@@ -200,10 +200,9 @@ export default function RoleGate({ onLogin }: RoleGateProps) {
         <div className="flex flex-col items-center text-center pb-6 sm:pb-8 border-b border-[#16253c]">
           <div className="flex items-center justify-center gap-3 mb-3">
             <img 
-              src="https://www.eppnatur.es/media/yootheme/cache/1c/logo_eppnatur_3-1ce587ca.webp" 
+              src="/assets/aistudio/EPP_NATUR_LOGO_ef7b83ec.webp" 
               alt="EPP NATUR" 
               className="h-10 object-contain filter brightness-110 drop-shadow-md"
-              referrerPolicy="no-referrer"
               id="brand-logo-gate"
             />
           </div>

@@ -94,10 +94,9 @@ export default function BezelSidebar({
         {/* EPP Natur Branding */}
         <div className="select-none flex flex-col items-start gap-1 mb-2" id="bezel-sidebar-epp-natur-logo">
           <img 
-            src="https://www.eppnatur.es/media/yootheme/cache/1c/logo_eppnatur_3-1ce587ca.webp" 
+            src="/assets/aistudio/EPP_NATUR_LOGO_ef7b83ec.webp" 
             alt="EPP NATUR Logo" 
             className="h-8 object-contain filter brightness-110 mb-1"
-            referrerPolicy="no-referrer"
           />
           <div className="text-[8px] text-slate-500 uppercase tracking-[0.2em] font-mono font-bold ml-1">
             STEERING WHEEL STOCK

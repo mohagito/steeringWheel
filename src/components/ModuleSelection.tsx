@@ -25,10 +25,9 @@ export default function ModuleSelection({
       {/* Top Bar / Branding */}
       <header className="w-full max-w-md pt-4 sm:pt-8 flex flex-col items-center z-10">
         <img
-          src="https://www.eppnatur.es/media/yootheme/cache/1c/logo_eppnatur_3-1ce587ca.webp"
+          src="/assets/aistudio/EPP_NATUR_LOGO_ef7b83ec.webp"
           alt="EPP NATUR Logo"
           className="h-9 sm:h-10 object-contain filter brightness-110 mb-4"
-          referrerPolicy="no-referrer"
         />
         <h1
           id="module-selection-title"
