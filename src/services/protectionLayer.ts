@@ -26,7 +26,8 @@ import {
   Box,
   Reference,
   MeshInventoryAdjustment,
-  MeshPhysicalInventoryParams
+  MeshPhysicalInventoryParams,
+  MeshExcelInvoicePublic
 } from "../types";
 import { getISOWeekCode } from "../utils/timeUtils";
 
@@ -239,16 +240,33 @@ export function assertCanDirectlyModifyStock(
 }
 
 /**
- * Helper to clean undefined values before saving to Firestore
+ * Recursively cleans undefined values from nested plain objects and arrays before saving to Firestore,
+ * while preserving null, primitives, Date, and Firestore Timestamp / FieldValue sentinels.
  */
-export const cleanDocData = <T extends Record<string, any>>(obj: T): T => {
-  const clean: any = {};
-  Object.keys(obj).forEach((key) => {
-    if (obj[key] !== undefined) {
-      clean[key] = obj[key];
+function deepCleanValue(val: any): any {
+  if (val === undefined) return undefined;
+  if (val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => deepCleanValue(item))
+      .filter((item) => item !== undefined);
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    return val;
+  }
+  const cleanObj: Record<string, any> = {};
+  for (const key of Object.keys(val)) {
+    const cleaned = deepCleanValue(val[key]);
+    if (cleaned !== undefined) {
+      cleanObj[key] = cleaned;
     }
-  });
-  return clean as T;
+  }
+  return cleanObj;
+}
+
+export const cleanDocData = <T extends Record<string, any>>(obj: T): T => {
+  return deepCleanValue(obj) as T;
 };
 
 /**
@@ -975,6 +993,55 @@ export async function executeProtectedReturnS2toS1(
 
   await executeProtectedStockOperation({
     operationType: "RETURN_S2_TO_S1",
+    deltas,
+    operatorName,
+    transactions
+  });
+}
+
+/**
+ * 3b. Return from Stock 3 to Stock 1 (Atomically moves quantity from Stock 3 Finished Goods back to Stock 1 Raw)
+ */
+export async function executeProtectedReturnS3toS1(
+  refCode: string,
+  quantity: number,
+  operatorName: string,
+  notes?: string
+) {
+  const qtyCheck = validateQuantity(quantity, `Return quantity for ${refCode}`);
+  if (!qtyCheck.valid) throw new Error(qtyCheck.error);
+
+  const cleanRef = refCode.trim().toUpperCase();
+  const qty = qtyCheck.value;
+  const timestamp = new Date().toISOString();
+
+  const deltas: ProtectedStockDelta[] = [
+    {
+      reference: cleanRef,
+      delta1: qty,
+      delta3: -qty
+    }
+  ];
+
+  const transId = `trans-ret-s3-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`;
+  const transactions: any[] = [
+    {
+      id: transId,
+      reference: cleanRef,
+      movementType: "RETURN S3->S1",
+      stock: "Stock 3 -> Stock 1",
+      quantity: qty,
+      expectedQty: qty,
+      actualQty: qty,
+      difference: 0,
+      operatorName,
+      timestamp,
+      notes: `Return from Stock 3 to Stock 1 (Not Touched). Qty: ${qty}${notes ? `. ${notes}` : ""}`
+    }
+  ];
+
+  await executeProtectedStockOperation({
+    operationType: "RETURN_S3_TO_S1",
     deltas,
     operatorName,
     transactions
@@ -2156,6 +2223,166 @@ export async function executeProtectedUpdateDelivery(
 }
 
 /**
+ * 9c. Centralized Duplicate Invoice Number Guard (Cross-Collection: `invoices` + `mesh_excel_invoices`)
+ * Ensures an invoice number cannot be added or approved twice by any operator or manager.
+ */
+export interface DuplicateInvoiceMatch {
+  isDuplicate: boolean;
+  source?: "invoices" | "mesh_excel_invoices";
+  existingId?: string;
+  existingInvoiceNumber?: string;
+  existingStatus?: string;
+  existingOperator?: string;
+  isPendingExcelVerification?: boolean;
+  reason?: string;
+}
+
+export function normalizeInvoiceNumberKey(raw: string | null | undefined): string {
+  return (raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "");
+}
+
+export function findDuplicateInvoiceMatch(
+  invoiceNumber: string,
+  receivingInvoices: Pick<ReceivingInvoice, "id" | "invoiceNumber" | "status" | "operator">[],
+  meshExcelInvoices: Pick<MeshExcelInvoicePublic, "id" | "invoiceNumber" | "status" | "stockPosted" | "confirmedBy">[],
+  options?: {
+    excludeInvoiceId?: string;
+    allowSamePendingInvoiceNumber?: boolean;
+  }
+): DuplicateInvoiceMatch {
+  const cleanKey = normalizeInvoiceNumberKey(invoiceNumber);
+  if (!cleanKey) return { isDuplicate: false };
+
+  const excludeId = (options?.excludeInvoiceId || "").trim();
+
+  // 1. Check `invoices` collection (ignore cancelled invoices and self)
+  for (const inv of receivingInvoices) {
+    if (!inv || inv.status === "cancelled") continue;
+    if (excludeId && inv.id === excludeId) continue;
+    if (normalizeInvoiceNumberKey(inv.invoiceNumber) === cleanKey) {
+      if (options?.allowSamePendingInvoiceNumber && inv.status === "pending") {
+        continue;
+      }
+      const statusLabel = inv.status === "approved" ? "already APPROVED & committed to stock" : "already exists (PENDING)";
+      return {
+        isDuplicate: true,
+        source: "invoices",
+        existingId: inv.id,
+        existingInvoiceNumber: inv.invoiceNumber,
+        existingStatus: inv.status,
+        existingOperator: inv.operator,
+        isPendingExcelVerification: false,
+        reason: `Invoice "${inv.invoiceNumber}" ${statusLabel}${inv.operator ? ` by ${inv.operator}` : ""}. Duplicate entry is blocked.`
+      };
+    }
+  }
+
+  // 2. Check `mesh_excel_invoices` collection (ignore rejected invoices and self)
+  for (const mxl of meshExcelInvoices) {
+    if (!mxl || mxl.status === "rejected") continue;
+    if (excludeId && mxl.id === excludeId) continue;
+    if (normalizeInvoiceNumberKey(mxl.invoiceNumber) === cleanKey) {
+      const isPosted = mxl.stockPosted === true || mxl.status === "stock_posted" || mxl.status === "approved";
+      const isPendingVerification =
+        !isPosted &&
+        (mxl.status === "pending_operator" ||
+          mxl.status === "operator_scanning" ||
+          mxl.status === "recount_requested" ||
+          mxl.status === "needs_review");
+      return {
+        isDuplicate: true,
+        source: "mesh_excel_invoices",
+        existingId: mxl.id,
+        existingInvoiceNumber: mxl.invoiceNumber,
+        existingStatus: mxl.status,
+        existingOperator: mxl.confirmedBy,
+        isPendingExcelVerification: isPendingVerification,
+        reason: isPosted
+          ? `Invoice "${mxl.invoiceNumber}" already exists and was already posted to Stock 1 via Excel Verification. Duplicate entry is blocked.`
+          : `Invoice "${mxl.invoiceNumber}" already exists as a Pending Excel Verification invoice. Please open it from Pending Verification instead of adding it again.`
+      };
+    }
+  }
+
+  return { isDuplicate: false };
+}
+
+export async function checkDuplicateInvoiceAcrossSystem(
+  invoiceNumber: string,
+  options?: {
+    excludeInvoiceId?: string;
+    allowSamePendingInvoiceNumber?: boolean;
+  }
+): Promise<DuplicateInvoiceMatch> {
+  const cleanKey = normalizeInvoiceNumberKey(invoiceNumber);
+  if (!cleanKey) return { isDuplicate: false };
+
+  const [invSnap, mxlSnap] = await Promise.all([
+    getDocs(collection(db, "invoices")),
+    getDocs(collection(db, "mesh_excel_invoices"))
+  ]);
+
+  const receivingInvoices: Pick<ReceivingInvoice, "id" | "invoiceNumber" | "status" | "operator">[] = [];
+  invSnap.forEach((d) => {
+    const data = d.data() as any;
+    receivingInvoices.push({
+      id: d.id,
+      invoiceNumber: data.invoiceNumber || "",
+      status: data.status || "pending",
+      operator: data.operator || ""
+    });
+  });
+
+  const meshExcelInvoices: Pick<MeshExcelInvoicePublic, "id" | "invoiceNumber" | "status" | "stockPosted" | "confirmedBy">[] = [];
+  mxlSnap.forEach((d) => {
+    const data = d.data() as any;
+    meshExcelInvoices.push({
+      id: d.id,
+      invoiceNumber: data.invoiceNumber || "",
+      status: data.status || "pending_operator",
+      stockPosted: Boolean(data.stockPosted),
+      confirmedBy: data.confirmedBy || ""
+    });
+  });
+
+  return findDuplicateInvoiceMatch(invoiceNumber, receivingInvoices, meshExcelInvoices, options);
+}
+
+export async function assertInvoiceNumberNotDuplicate(
+  invoiceNumber: string,
+  options?: {
+    excludeInvoiceId?: string;
+    allowSamePendingInvoiceNumber?: boolean;
+    operatorName?: string;
+    attemptedOperation?: string;
+  }
+): Promise<void> {
+  const match = await checkDuplicateInvoiceAcrossSystem(invoiceNumber, {
+    excludeInvoiceId: options?.excludeInvoiceId,
+    allowSamePendingInvoiceNumber: options?.allowSamePendingInvoiceNumber
+  });
+
+  if (match.isDuplicate) {
+    const msg =
+      match.reason ||
+      `Invoice "${invoiceNumber.trim().toUpperCase()}" already exists. Duplicate invoice entry is not allowed.`;
+    logProtectionIncident({
+      eventType: "DUPLICATE_OPERATION_BLOCKED",
+      attemptedOperation: options?.attemptedOperation || "INVOICE_CREATE",
+      reason: msg,
+      operator: options?.operatorName || "Operator",
+      source: "ProtectionLayer"
+    });
+    throw new Error(`DUPLICATE_INVOICE_BLOCKED: ${msg}`);
+  }
+}
+
+/**
  * 10. Approve Intake Receiving Invoice (Atomically adds scanned items to Stock 1 or Stock 3)
  */
 export async function executeProtectedApproveInvoice(
@@ -2180,6 +2407,13 @@ export async function executeProtectedApproveInvoice(
   if (!invoiceData.items || invoiceData.items.length === 0) {
     throw new Error("Invoice contains no scanned boxes to approve.");
   }
+
+  // Strictly block approving a duplicate invoice number that already exists in invoices or mesh_excel_invoices
+  await assertInvoiceNumberNotDuplicate(invoiceData.invoiceNumber, {
+    excludeInvoiceId: invoiceId,
+    operatorName,
+    attemptedOperation: "INVOICE_APPROVE"
+  });
 
   const timestamp = new Date().toISOString();
   const deltas: ProtectedStockDelta[] = [];
@@ -2393,9 +2627,32 @@ export async function executeProtectedUpdateInvoice(
     invoiceNumber: updatedInvoice.invoiceNumber.trim().toUpperCase()
   };
 
+  const isPostApprovalModification =
+    safeInvoice.status === "approved" && previousInvoice && previousInvoice.status === "approved";
+
+  if (isPostApprovalModification) {
+    safeInvoice.modifiedAfterScanning = true;
+    safeInvoice.modifiedAfterScanningAt = timestamp;
+    safeInvoice.modifiedAfterScanningBy = operatorName;
+  }
+
+  // Prevent renaming an invoice to a number that already exists on another active invoice
+  if (
+    safeInvoice.status !== "cancelled" &&
+    (!previousInvoice ||
+      normalizeInvoiceNumberKey(previousInvoice.invoiceNumber) !==
+        normalizeInvoiceNumberKey(safeInvoice.invoiceNumber))
+  ) {
+    await assertInvoiceNumberNotDuplicate(safeInvoice.invoiceNumber, {
+      excludeInvoiceId: safeInvoice.id,
+      operatorName,
+      attemptedOperation: "INVOICE_UPDATE"
+    });
+  }
+
   const invoiceRef = doc(db, "invoices", safeInvoice.id);
 
-  if (safeInvoice.status === "approved" && previousInvoice && previousInvoice.status === "approved") {
+  if (isPostApprovalModification) {
     // Calculate differences per reference
     const oldMap: Record<string, { s1: number; s2: number; s3: number }> = {};
     (previousInvoice.items || []).forEach((it) => {
@@ -2876,6 +3133,8 @@ export async function executeProtectedEditOperation(
 
     if (txData.movementType === "TRANSFER S1->S2" || txData.movementType === "TRANSFER") {
       deltas.push({ reference: refCode, delta1: -delta, delta2: delta });
+    } else if (txData.movementType === "RETURN S3->S1" || txData.stock === "Stock 3 -> Stock 1") {
+      deltas.push({ reference: refCode, delta1: delta, delta3: -delta });
     } else if (txData.movementType === "RETURN S2->S1" || txData.movementType?.includes("RETURN")) {
       deltas.push({ reference: refCode, delta1: delta, delta2: -delta });
     } else {
@@ -3209,6 +3468,8 @@ export async function executeProtectedDeleteOrReverseOperation(
 
     if (txData.movementType === "TRANSFER S1->S2" || txData.movementType === "TRANSFER") {
       deltas.push({ reference: refCode, delta1: qty, delta2: -qty });
+    } else if (txData.movementType === "RETURN S3->S1" || txData.stock === "Stock 3 -> Stock 1") {
+      deltas.push({ reference: refCode, delta1: -qty, delta3: qty });
     } else if (txData.movementType === "RETURN S2->S1" || txData.movementType?.includes("RETURN")) {
       deltas.push({ reference: refCode, delta1: -qty, delta2: qty });
     } else {

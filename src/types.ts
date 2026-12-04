@@ -136,7 +136,7 @@ export interface InventoryTransaction {
   id: string;
   barcode?: string;
   reference: string;
-  movementType: "STOCK 1 IN" | "STOCK 1 OUT" | "TRANSFER S1->S2" | "STOCK 2 IN" | "STOCK 2 OUT" | "STOCK 2 OUT / STOCK 3 IN" | "STOCK 3 IN" | "STOCK 3 OUT" | "TRANSFER" | "DELIVERY" | "SCRAP (CON COLA)" | "SCRAP (SIN COLA)" | "RETURN S2->S1" | "INCOMPLETA" | string;
+  movementType: "STOCK 1 IN" | "STOCK 1 OUT" | "TRANSFER S1->S2" | "STOCK 2 IN" | "STOCK 2 OUT" | "STOCK 2 OUT / STOCK 3 IN" | "STOCK 3 IN" | "STOCK 3 OUT" | "TRANSFER" | "DELIVERY" | "SCRAP (CON COLA)" | "SCRAP (SIN COLA)" | "RETURN S2->S1" | "RETURN S3->S1" | "INCOMPLETA" | string;
   stock: "Stock 1" | "Stock 2" | "Stock 3" | "Stock 1 -> Stock 2" | "Stock 2 -> Stock 3" | "Stock 2 -> Stock 1" | string;
   quantity: number;
   operatorName: string;
@@ -218,6 +218,9 @@ export interface ReceivingInvoice {
   sourceType?: InvoiceSourceType;
   targetStock?: "Stock 1" | "Stock 2" | "Stock 3";
   origin?: "RAW_MATERIAL" | "ZDF";
+  modifiedAfterScanning?: boolean;
+  modifiedAfterScanningAt?: string;
+  modifiedAfterScanningBy?: string;
 }
 
 export interface ReferenceSummary {
@@ -334,6 +337,7 @@ export interface BezelInvoiceItem {
   destinationStock: "STOCK 1" | "STOCK 2";
   description?: string;
   client?: string;
+  operationId?: string;
 }
 
 export interface BezelInvoice {
@@ -437,4 +441,345 @@ export interface BlueMaterialMovement {
   notes?: string;
 }
 
+// ==========================================
+// SAFE EXCEL-BASED MESH INCOMING & BLIND VERIFICATION CONTRACTS
+// ==========================================
 
+export type MeshExcelInvoiceStatus =
+  | "draft"
+  | "awaiting_confirmation"
+  | "pending_operator"
+  | "operator_scanning"
+  | "operator_submitted"
+  | "operator_approved"
+  | "stock_posting"
+  | "stock_posted"
+  | "needs_review"
+  | "recount_requested"
+  | "approved"
+  | "rejected";
+
+export type MeshExcelRowClassification =
+  | "MATCHED_MESH_POSITIVE"
+  | "MATCHED_MESH_ZERO"
+  | "KNOWN_NON_MESH"
+  | "UNKNOWN_OR_AMBIGUOUS"
+  | "INVALID_ROW";
+
+export interface MeshExcelParsedRow {
+  rowNumber: number; // 1-indexed Excel row number
+  rawReference: string;
+  normalizedReference: string;
+  description: string;
+  rawQuantity: any;
+  quantity: number | null;
+  classification: MeshExcelRowClassification;
+  reason?: string;
+  knownNonMeshCategory?: string; // e.g. "Soft", "Bezel", "Steering Wheel", "Precosido", "Associated Leather"
+  catalogDescription?: string;
+  catalogCustomer?: string;
+}
+
+export interface MeshExcelExpectedLine {
+  reference: string;
+  description: string;
+  catalogDescription?: string;
+  customer?: string;
+  quantity: number;
+  sourceRows: number[]; // All 1-indexed Excel rows contributing to this aggregated Mesh reference
+  occurrenceCount: number;
+}
+
+export interface MeshExcelDuplicateRefNotice {
+  reference: string;
+  rows: { rowNumber: number; quantity: number }[];
+  totalQuantity: number;
+}
+
+export interface MeshExcelSoftsMalhasCrossCheck {
+  sheetFound: boolean;
+  malhasCodesDetected: string[];
+  codesInSheetNotInCatalog: string[];
+  codesInPositiveImportNotInSheet: string[];
+}
+
+export interface MeshExcelParseResult {
+  valid: boolean;
+  blockingErrors: string[];
+  warnings: string[];
+  originalFilename: string;
+  fileSize: number;
+  fileFingerprint: string; // SHA-256 hex digest
+  worksheetName: string;
+  availableSheets: string[];
+  headerRowNumber: number | null;
+  detectedColumns: {
+    referenceCol: number | null;
+    descriptionCol: number | null;
+    quantityCol: number | null;
+    referenceHeader?: string;
+    descriptionHeader?: string;
+    quantityHeader?: string;
+  };
+  invoiceNumber: string;
+  filenameInvoiceNumber?: string;
+  invoiceDate: string; // Authoritative YYYY-MM-DD from worksheet
+  invoiceDateRaw?: string;
+  filenameDate?: string; // Normalized YYYY-MM-DD parsed from filename if present
+  dateDiscrepancyWarning?: string;
+  invoiceNumberDiscrepancyWarning?: string;
+  supplier: string;
+  totalInvoiceLinesScanned: number;
+  matchedPositiveMeshLines: MeshExcelExpectedLine[]; // Aggregated by exact Mesh reference, qty > 0
+  matchedZeroMeshLines: MeshExcelParsedRow[];
+  knownNonMeshRows: MeshExcelParsedRow[];
+  unknownOrAmbiguousRows: MeshExcelParsedRow[];
+  invalidRows: MeshExcelParsedRow[];
+  duplicateMeshRefNotices: MeshExcelDuplicateRefNotice[];
+  totalPositiveMeshRefs: number;
+  totalPositiveMeshQuantity: number;
+  softsMalhasCrossCheck?: MeshExcelSoftsMalhasCrossCheck;
+}
+
+export interface MeshExcelVerificationItem {
+  id: string;
+  reference: string;
+  quantity: number;
+  scannedAt: string;
+  description?: string;
+  boxBarcode?: string;
+  rawBarcode?: string;
+  boxSerial?: string;
+  entryMethod?: "scan" | "manual";
+}
+
+export interface MeshExcelScanCorrectionRecord {
+  id: string;
+  removedItemId: string;
+  reference: string;
+  quantity: number;
+  rawBarcode?: string;
+  boxSerial?: string;
+  removedBy: string;
+  removedById?: string;
+  removedAt: string;
+  reason: string;
+}
+
+export interface MeshExcelAggregatedActualLine {
+  reference: string;
+  quantity: number;
+  boxCount: number;
+  description?: string;
+}
+
+export interface MeshExcelVerificationAttempt {
+  attemptNumber: number;
+  operatorName: string;
+  operatorId?: string;
+  submittedAt: string;
+  items: MeshExcelVerificationItem[];
+  aggregatedByReference: MeshExcelAggregatedActualLine[];
+  totalBoxes: number;
+  totalQuantity: number;
+  notes?: string;
+  discrepancyAcknowledged?: boolean;
+  discrepancyNote?: string;
+  correctionHistory?: MeshExcelScanCorrectionRecord[];
+  comparisonSnapshot?: MeshExcelComparisonResult;
+}
+
+export interface MeshExcelManagerDecisionRecord {
+  action:
+    | "approved"
+    | "recount_requested"
+    | "rejected"
+    | "operator_approved"
+    | "partial_recovery"
+    | "manager_post_scan_edit";
+  decidedBy: string;
+  decidedById?: string;
+  decidedAt: string;
+  attemptNumber?: number;
+  comment?: string;
+  reason?: string;
+  approvedTotalQuantity?: number;
+}
+
+export interface MeshExcelPostScanAdjustment {
+  id: string;
+  reference: string;
+  oldQty: number;
+  newQty: number;
+  delta: number; // newQty - oldQty (negative removes from Stock 1, positive adds to Stock 1)
+  stock1Before: number;
+  stock1After: number;
+  transactionId: string;
+  modifiedBy: string;
+  modifiedById?: string;
+  modifiedAt: string;
+  reason: string;
+}
+
+export interface MeshExcelEmailNotificationRecord {
+  idempotencyKey: string;
+  attemptNumber: number;
+  recipient: string;
+  subject: string;
+  status: "sent" | "failed" | "not_configured";
+  provider?: string;
+  messageId?: string;
+  attemptedAt: string;
+  sentAt?: string;
+  error?: string;
+  openInvoiceUrl?: string;
+}
+
+export type MeshExcelResolutionSource =
+  | "exact_match"
+  | "excel"
+  | "scanned"
+  | "custom"
+  | "excluded";
+
+export interface MeshExcelApprovedLine {
+  reference: string;
+  description: string;
+  expectedQty: number;
+  verifiedQty: number;
+  approvedQty: number;
+  resolutionSource: MeshExcelResolutionSource;
+  note?: string;
+}
+
+export interface MeshExcelPostedRefRecord {
+  reference: string;
+  expectedQty: number;
+  addedQty: number;
+  difference: number;
+  stock1Before: number;
+  stock1After: number;
+  transactionId: string;
+  postedAt: string;
+}
+
+/**
+ * Invoice verification document stored in `mesh_excel_invoices/{invoiceId}`.
+ * Original invoice identity fields remain strictly immutable after Manager Excel confirmation.
+ * Expected Excel lines remain strictly immutable in `mesh_excel_invoices_private/{invoiceId}`.
+ */
+export interface MeshExcelInvoicePublic {
+  id: string;
+  workflowType: "MESH_EXCEL_BLIND_VERIFICATION" | "MESH_EXCEL_DOUBLE_VERIFICATION";
+  invoiceNumber: string;
+  normalizedInvoiceNumber: string;
+  supplier: string;
+  normalizedSupplier: string;
+  invoiceDate: string; // Authoritative worksheet date (YYYY-MM-DD)
+  filenameDate?: string;
+  dateDiscrepancyWarning?: string;
+  originalFilename: string;
+  fileFingerprint: string;
+  status: MeshExcelInvoiceStatus;
+  stockPosted: boolean;
+  stockPostedAt?: string | null;
+  stockPostingId?: string;
+  stockPostingError?: string | null;
+  postedReferenceCodes?: string[];
+  confirmedBy: string;
+  confirmedById?: string;
+  approvedBy?: string;
+  approvedById?: string;
+  approvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  recountCount: number;
+  recountReason?: string;
+  latestAttemptNumber: number;
+  latestVerification?: MeshExcelVerificationAttempt | null;
+  verificationAttempts: MeshExcelVerificationAttempt[];
+  managerDecision?: MeshExcelManagerDecisionRecord | null;
+  decisionHistory: MeshExcelManagerDecisionRecord[];
+  emailNotification?: MeshExcelEmailNotificationRecord | null;
+  emailNotificationHistory?: MeshExcelEmailNotificationRecord[];
+  modifiedAfterScanning?: boolean;
+  modifiedAfterScanningAt?: string;
+  modifiedAfterScanningBy?: string;
+  adjustedReferenceTotals?: Record<string, number>;
+  postScanAdjustments?: MeshExcelPostScanAdjustment[];
+}
+
+/**
+ * Immutable expected Excel Mesh invoice record stored in `mesh_excel_invoices_private/{invoiceId}`.
+ * Operators may read `expectedLines` for live double-verification against physical scans,
+ * but can NEVER modify `expectedLines`, `expectedTotalQuantity`, or original Excel parse metadata.
+ */
+export interface MeshExcelInvoicePrivate {
+  id: string;
+  invoiceNumber: string;
+  supplier: string;
+  invoiceDate: string;
+  originalFilename: string;
+  fileFingerprint: string;
+  worksheetName: string;
+  headerRowNumber: number;
+  expectedLines: MeshExcelExpectedLine[]; // IMMUTABLE after Excel confirmation
+  expectedMeshRefCount: number;
+  expectedTotalQuantity: number;
+  zeroQtyMeshLines: { rowNumber: number; reference: string; description: string }[];
+  excludedNonMeshCount: number;
+  unknownOrAmbiguousRefs: { rowNumber: number; reference: string; description: string; quantity: number | null }[];
+  invalidRowCount: number;
+  warnings: string[];
+  duplicateMeshRefNotices: MeshExcelDuplicateRefNotice[];
+  stockPostingStatus: "pending" | "posting" | "partial_failure" | "posted";
+  stockPostedAt?: string | null;
+  stockPostingId?: string;
+  stockPostingError?: string | null;
+  stockOperationIds: string[];
+  postedReferences?: MeshExcelPostedRefRecord[];
+  approvedLines?: MeshExcelApprovedLine[];
+  approvedTotalQuantity?: number;
+  approvedBy?: string;
+  approvedById?: string;
+  approvedAt?: string;
+  approvedAttemptNumber?: number;
+  approvalComment?: string;
+  confirmedBy: string;
+  confirmedById?: string;
+  createdAt: string;
+}
+
+export type MeshExcelComparisonRowStatus =
+  | "match"
+  | "insufficient"
+  | "excess"
+  | "quantity_diff"
+  | "missing"
+  | "unexpected";
+
+export interface MeshExcelComparisonRow {
+  reference: string;
+  description: string;
+  expectedQty: number;
+  verifiedQty: number;
+  remainingQty: number; // Math.max(0, expectedQty - verifiedQty)
+  difference: number; // verifiedQty - expectedQty
+  status: MeshExcelComparisonRowStatus;
+  verifiedBoxCount: number;
+}
+
+export interface MeshExcelComparisonResult {
+  rows: MeshExcelComparisonRow[];
+  totalExpectedQty: number;
+  totalVerifiedQty: number;
+  totalRemainingQty: number;
+  overallDiscrepancy: number; // totalVerifiedQty - totalExpectedQty
+  matchingCount: number;
+  insufficientCount: number;
+  excessCount: number;
+  quantityDiffCount: number; // insufficientCount + excessCount (backward-compatible aggregate)
+  missingCount: number;
+  unexpectedCount: number;
+  isExactMatch: boolean;
+}

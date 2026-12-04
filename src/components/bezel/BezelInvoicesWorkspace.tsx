@@ -20,11 +20,19 @@ import {
   Package,
   Layers,
   X,
-  Printer
+  Printer,
+  Edit2,
+  Check
 } from "lucide-react";
 import { useEffect } from "react";
 import Swal from "sweetalert2";
-import { deleteBezelInvoice, clearAllBezelInvoices, cleanDeliveryInvoicesFromIncomingRegister } from "../../services/bezelService";
+import {
+  deleteBezelInvoice,
+  clearAllBezelInvoices,
+  cleanDeliveryInvoicesFromIncomingRegister,
+  editBezelInvoiceItem,
+  deleteBezelInvoiceItem
+} from "../../services/bezelService";
 import { formatSystemTime, getMoroccoTodayDateString } from "../../utils/timeUtils";
 
 interface BezelInvoicesWorkspaceProps {
@@ -49,10 +57,17 @@ export default function BezelInvoicesWorkspace({
   const [searchQuery, setSearchQuery] = useState("");
   const [shiftFilter, setShiftFilter] = useState<"ALL" | "SHIFT A" | "SHIFT B">("ALL");
   const [timeFilter, setTimeFilter] = useState<"all" | "today" | "week" | "month">("all");
-  const [selectedInvoice, setSelectedInvoice] = useState<BezelInvoice | null>(null);
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
   const [sortField, setSortField] = useState<"date" | "invoiceNumber" | "totalQuantity">("date");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
   const [isClearing, setIsClearing] = useState(false);
+
+  // Inline item edit / delete state inside the Invoice Details Modal
+  const [editingItemKey, setEditingItemKey] = useState<string | null>(null);
+  const [editItemReference, setEditItemReference] = useState("");
+  const [editItemDestination, setEditItemDestination] = useState<"STOCK 1" | "STOCK 2">("STOCK 1");
+  const [editItemQuantity, setEditItemQuantity] = useState("");
+  const [busyItemKey, setBusyItemKey] = useState<string | null>(null);
 
   // Automatically purge legacy delivery invoices from the bezel_invoices Firestore collection
   useEffect(() => {
@@ -72,6 +87,17 @@ export default function BezelInvoicesWorkspace({
       return true;
     });
   }, [invoices]);
+
+  // Live-synced selected invoice so item edits/deletions reflect immediately from Firestore
+  const selectedInvoice = useMemo(() => {
+    if (!selectedInvoiceId) return null;
+    return incomingInvoices.find((inv) => inv.id === selectedInvoiceId) || null;
+  }, [incomingInvoices, selectedInvoiceId]);
+
+  const handleCloseModal = () => {
+    setSelectedInvoiceId(null);
+    setEditingItemKey(null);
+  };
 
   // References lookup map for quick descriptions
   const refMap = useMemo(() => {
@@ -255,12 +281,134 @@ export default function BezelInvoicesWorkspace({
 
     try {
       await deleteBezelInvoice(inv.id);
-      if (selectedInvoice?.id === inv.id) {
-        setSelectedInvoice(null);
+      if (selectedInvoiceId === inv.id) {
+        handleCloseModal();
       }
       onSuccess(`Invoice ${inv.invoiceNumber} removed from register.`);
     } catch (err: any) {
       onError(err.message || "Failed to delete invoice record.");
+    }
+  };
+
+  // Start editing a single item row inside the Invoice Details modal
+  const handleStartEditItem = (itemKey: string, item: BezelInvoice["items"][number]) => {
+    if (!isManager) {
+      onError("Only Supervisors or Managers can edit invoice items.");
+      return;
+    }
+    setEditingItemKey(itemKey);
+    setEditItemReference(item.reference);
+    setEditItemDestination(item.destinationStock);
+    setEditItemQuantity(String(item.quantity));
+  };
+
+  // Save edited item row and adjust Bezel stock atomically
+  const handleSaveEditItem = async (
+    inv: BezelInvoice,
+    item: BezelInvoice["items"][number],
+    idx: number,
+    itemKey: string
+  ) => {
+    if (!isManager) {
+      onError("Only Supervisors or Managers can edit invoice items.");
+      return;
+    }
+
+    const parsedQty = Number(editItemQuantity);
+    if (!Number.isInteger(parsedQty) || parsedQty <= 0) {
+      onError("Quantity must be a positive whole number.");
+      return;
+    }
+
+    const cleanRef = editItemReference.trim();
+    if (!cleanRef) {
+      onError("Please select a valid Bezel reference.");
+      return;
+    }
+
+    setBusyItemKey(itemKey);
+    try {
+      const res = await editBezelInvoiceItem({
+        invoiceId: inv.id,
+        itemId: item.id,
+        itemIndex: idx,
+        newReference: cleanRef,
+        newQuantity: parsedQty,
+        newDestinationStock: editItemDestination,
+        operatorName: currentUser.fullName
+      });
+      setEditingItemKey(null);
+      if (res.changed) {
+        onSuccess(
+          `Updated ${res.newReference} (${res.oldQuantity} → ${res.newQuantity} PCS, ${res.newDestinationStock}). Bezel stock updated.`
+        );
+      }
+    } catch (err: any) {
+      onError(err?.message || "Failed to update invoice item and adjust stock.");
+    } finally {
+      setBusyItemKey(null);
+    }
+  };
+
+  // Delete a single item row inside an invoice and deduct its quantity from Bezel stock atomically
+  const handleDeleteInvoiceItem = async (
+    inv: BezelInvoice,
+    item: BezelInvoice["items"][number],
+    idx: number,
+    itemKey: string
+  ) => {
+    if (!isManager) {
+      onError("Only Supervisors or Managers can delete invoice items.");
+      return;
+    }
+
+    const isLastItem = (inv.items?.length || 0) <= 1;
+    const confirmRes = await Swal.fire({
+      title: `Delete ${item.reference}?`,
+      html: `
+        <div style="text-align:left;font-size:13px;line-height:1.5;color:#334155;">
+          <p>This will permanently remove <strong>${item.reference}</strong> (${item.quantity.toLocaleString()} PCS) from invoice <strong>${inv.invoiceNumber}</strong>.</p>
+          <p style="margin-top:8px;color:#b91c1c;font-weight:600;">
+            Stock Impact: -${item.quantity.toLocaleString()} PCS will be deducted from Bezel ${item.destinationStock}.
+          </p>
+          ${isLastItem ? '<p style="margin-top:6px;font-size:12px;color:#64748b;">This is the last item in the invoice, so the empty invoice record will also be removed.</p>' : ""}
+        </div>
+      `,
+      icon: "warning",
+      showCancelButton: true,
+      confirmButtonColor: "#dc2626",
+      cancelButtonColor: "#64748b",
+      confirmButtonText: "Yes, Delete & Update Stock",
+      cancelButtonText: "Cancel"
+    });
+
+    if (!confirmRes.isConfirmed) return;
+
+    setBusyItemKey(itemKey);
+    try {
+      const res = await deleteBezelInvoiceItem({
+        invoiceId: inv.id,
+        itemId: item.id,
+        itemIndex: idx,
+        operatorName: currentUser.fullName
+      });
+      if (editingItemKey === itemKey) {
+        setEditingItemKey(null);
+      }
+      if (res.invoiceDeleted) {
+        handleCloseModal();
+        onSuccess(
+          `Deleted ${res.removedReference} (-${res.removedQuantity.toLocaleString()} PCS from ${res.destinationStock}) and removed empty invoice ${inv.invoiceNumber}.`
+        );
+      } else {
+        onSuccess(
+          `Deleted ${res.removedReference} (-${res.removedQuantity.toLocaleString()} PCS from ${res.destinationStock}). Stock updated.`
+        );
+      }
+    } catch (err: any) {
+      onError(err?.message || "Failed to delete invoice item and adjust stock.");
+    } finally {
+      setBusyItemKey(null);
     }
   };
 
@@ -287,7 +435,7 @@ export default function BezelInvoicesWorkspace({
     try {
       setIsClearing(true);
       await clearAllBezelInvoices();
-      setSelectedInvoice(null);
+      handleCloseModal();
       onSuccess("Bezel invoice register cleared.");
     } catch (err: any) {
       onError(err.message || "Failed to clear invoices.");
@@ -558,7 +706,10 @@ export default function BezelInvoicesWorkspace({
                       {/* INVOICE NUMBER */}
                       <td className="p-3.5 font-mono font-bold whitespace-nowrap">
                         <div
-                          onClick={() => setSelectedInvoice(inv)}
+                          onClick={() => {
+                            setSelectedInvoiceId(inv.id);
+                            setEditingItemKey(null);
+                          }}
                           className="flex items-center gap-2 text-blue-700 hover:text-blue-900 cursor-pointer group"
                         >
                           <div className="w-6 h-6 rounded bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 group-hover:bg-blue-100 transition-colors">
@@ -638,7 +789,10 @@ export default function BezelInvoicesWorkspace({
                           {/* Details Button matching screenshot */}
                           <button
                             type="button"
-                            onClick={() => setSelectedInvoice(inv)}
+                            onClick={() => {
+                              setSelectedInvoiceId(inv.id);
+                              setEditingItemKey(null);
+                            }}
                             className="px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50/70 hover:bg-blue-100 text-blue-700 text-xs font-semibold flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
                             title="View Invoice Details"
                           >
@@ -671,7 +825,7 @@ export default function BezelInvoicesWorkspace({
       {/* 4. Invoice Details Modal */}
       {selectedInvoice && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
             {/* Modal Header */}
             <div className="p-5 bg-slate-50 border-b border-slate-100 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-3">
@@ -695,7 +849,7 @@ export default function BezelInvoicesWorkspace({
 
               <button
                 type="button"
-                onClick={() => setSelectedInvoice(null)}
+                onClick={handleCloseModal}
                 className="p-2 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -716,7 +870,7 @@ export default function BezelInvoicesWorkspace({
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase font-bold block">Total Items</span>
-                  <span className="font-semibold text-slate-800">{selectedInvoice.items?.length || 1}</span>
+                  <span className="font-semibold text-slate-800">{selectedInvoice.items?.length || 0}</span>
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase font-bold block">Total Quantity</span>
@@ -729,7 +883,7 @@ export default function BezelInvoicesWorkspace({
                 <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-mono mb-2">
                   Invoice Items Breakdown
                 </h4>
-                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="border border-slate-200 rounded-xl overflow-x-auto">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-600 font-mono uppercase">
                       <tr>
@@ -738,28 +892,149 @@ export default function BezelInvoicesWorkspace({
                         <th className="p-2.5">Description</th>
                         <th className="p-2.5">Destination Stock</th>
                         <th className="p-2.5 text-right">Quantity</th>
+                        {isManager && <th className="p-2.5 text-center">Actions</th>}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {(selectedInvoice.items || []).map((it, idx) => {
-                        const refObj = refMap.get(it.reference.toUpperCase());
+                        const itemKey = it.id || `row-${idx}`;
+                        const isEditing = editingItemKey === itemKey;
+                        const isBusy = busyItemKey === itemKey;
+                        const displayRefCode = isEditing ? editItemReference : it.reference;
+                        const refObj = refMap.get(displayRefCode.toUpperCase());
+
                         return (
-                          <tr key={it.id || idx} className="hover:bg-slate-50/60">
+                          <tr key={itemKey} className={isEditing ? "bg-blue-50/40" : "hover:bg-slate-50/60"}>
                             <td className="p-2.5 font-mono text-slate-400 text-[11px]">{idx + 1}</td>
-                            <td className="p-2.5 font-mono font-bold text-blue-700">{it.reference}</td>
-                            <td className="p-2.5 text-slate-600">{refObj?.description || it.description || "—"}</td>
+
+                            {/* Reference */}
+                            <td className="p-2.5 font-mono font-bold text-blue-700">
+                              {isEditing ? (
+                                <select
+                                  value={editItemReference}
+                                  onChange={(e) => setEditItemReference(e.target.value)}
+                                  disabled={isBusy}
+                                  className="px-2 py-1 text-xs font-mono font-bold bg-white border border-blue-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-600"
+                                >
+                                  {!references.some((r) => r.code.toUpperCase() === editItemReference.toUpperCase()) && (
+                                    <option value={editItemReference}>{editItemReference}</option>
+                                  )}
+                                  {references.map((r) => (
+                                    <option key={r.code} value={r.code}>
+                                      {r.code}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                it.reference
+                              )}
+                            </td>
+
+                            {/* Description */}
+                            <td className="p-2.5 text-slate-600">
+                              {refObj?.description || it.description || "—"}
+                            </td>
+
+                            {/* Destination Stock */}
                             <td className="p-2.5 font-mono text-[11px]">
-                              <span className={`px-2 py-0.5 rounded font-bold ${
-                                it.destinationStock === "STOCK 2"
-                                  ? "bg-purple-50 text-purple-700 border border-purple-200"
-                                  : "bg-blue-50 text-blue-700 border border-blue-200"
-                              }`}>
-                                {it.destinationStock}
-                              </span>
+                              {isEditing ? (
+                                <select
+                                  value={editItemDestination}
+                                  onChange={(e) => setEditItemDestination(e.target.value as "STOCK 1" | "STOCK 2")}
+                                  disabled={isBusy}
+                                  className="px-2 py-1 text-[11px] font-mono font-bold bg-white border border-blue-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-600"
+                                >
+                                  <option value="STOCK 1">STOCK 1</option>
+                                  <option value="STOCK 2">STOCK 2</option>
+                                </select>
+                              ) : (
+                                <span
+                                  className={`px-2 py-0.5 rounded font-bold ${
+                                    it.destinationStock === "STOCK 2"
+                                      ? "bg-purple-50 text-purple-700 border border-purple-200"
+                                      : "bg-blue-50 text-blue-700 border border-blue-200"
+                                  }`}
+                                >
+                                  {it.destinationStock}
+                                </span>
+                              )}
                             </td>
-                            <td className="p-2.5 text-right font-mono font-bold text-slate-900">
-                              {it.quantity.toLocaleString()} PCS
+
+                            {/* Quantity */}
+                            <td className="p-2.5 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                              {isEditing ? (
+                                <input
+                                  type="number"
+                                  min={1}
+                                  step={1}
+                                  value={editItemQuantity}
+                                  onChange={(e) => setEditItemQuantity(e.target.value)}
+                                  disabled={isBusy}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      handleSaveEditItem(selectedInvoice, it, idx, itemKey);
+                                    } else if (e.key === "Escape") {
+                                      setEditingItemKey(null);
+                                    }
+                                  }}
+                                  className="w-24 px-2 py-1 text-right text-xs font-mono font-bold bg-white border border-blue-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-600"
+                                />
+                              ) : (
+                                `${it.quantity.toLocaleString()} PCS`
+                              )}
                             </td>
+
+                            {/* Actions */}
+                            {isManager && (
+                              <td className="p-2.5 text-center whitespace-nowrap">
+                                <div className="flex items-center justify-center gap-1">
+                                  {isEditing ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleSaveEditItem(selectedInvoice, it, idx, itemKey)}
+                                        className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer disabled:opacity-50"
+                                        title="Save changes & update Bezel stock"
+                                      >
+                                        <Check className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => setEditingItemKey(null)}
+                                        className="p-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+                                        title="Cancel edit"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busyItemKey !== null}
+                                        onClick={() => handleStartEditItem(itemKey, it)}
+                                        className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 border border-transparent hover:border-blue-200 transition-colors cursor-pointer disabled:opacity-40"
+                                        title="Edit item & adjust Bezel stock"
+                                      >
+                                        <Edit2 className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyItemKey !== null}
+                                        onClick={() => handleDeleteInvoiceItem(selectedInvoice, it, idx, itemKey)}
+                                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition-colors cursor-pointer disabled:opacity-40"
+                                        title="Delete item & deduct from Bezel stock"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            )}
                           </tr>
                         );
                       })}
@@ -782,7 +1057,7 @@ export default function BezelInvoicesWorkspace({
 
               <button
                 type="button"
-                onClick={() => setSelectedInvoice(null)}
+                onClick={handleCloseModal}
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-bold font-mono transition-colors cursor-pointer"
               >
                 Close

@@ -42,7 +42,7 @@ import { CustomSelect } from "./CustomSelect";
 import { LowStockAlertModal } from "./LowStockAlertModal";
 import ReturnZdfModal from "./ReturnZdfModal";
 import Swal from "sweetalert2";
-import { executeProtectedStockOperation } from "../services/protectionLayer";
+import { executeProtectedStockOperation, assertInvoiceNumberNotDuplicate } from "../services/protectionLayer";
 import { 
   calculateStockValuation, 
   calculateScrapValuation, 
@@ -430,6 +430,12 @@ export default function DashboardOverview({
         }));
 
         const invoiceId = `inv-${invNum.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}-${Date.now()}`;
+
+        // Strictly block duplicate invoice number across invoices & mesh_excel_invoices
+        await assertInvoiceNumberNotDuplicate(invNum, {
+          operatorName,
+          attemptedOperation: "INCOMING_RECEIPT"
+        });
 
         await executeProtectedStockOperation({
           operationType: "INCOMING_RECEIPT",

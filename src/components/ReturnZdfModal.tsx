@@ -10,7 +10,7 @@ import {
   ParsedZdfReturnDocument, 
   ParsedZdfReturnItem 
 } from "../services/returnZdfPdfParser";
-import { executeProtectedStockOperation } from "../services/protectionLayer";
+import { executeProtectedStockOperation, assertInvoiceNumberNotDuplicate } from "../services/protectionLayer";
 import { doc } from "firebase/firestore";
 import { db } from "../firebase";
 import { getMoroccoTodayDateString } from "../utils/timeUtils";
@@ -194,6 +194,13 @@ export default function ReturnZdfModal({
     setIsSubmitting(true);
     try {
       const operatorName = currentUser?.fullName || "Manager";
+
+      // Strictly block duplicate container/invoice number across invoices & mesh_excel_invoices
+      await assertInvoiceNumberNotDuplicate(cleanContainer, {
+        operatorName,
+        attemptedOperation: "RETURN_ZDF_RECEIPT"
+      });
+
       const now = new Date().toISOString();
       const moroccoToday = getMoroccoTodayDateString();
 

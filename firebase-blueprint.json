@@ -210,6 +210,69 @@
         "notes": { "type": "string", "description": "Notes or operation context" }
       },
       "required": ["reference", "quantity", "date", "operatorName", "timestamp"]
+    },
+    "MeshExcelInvoicePublic": {
+      "title": "MeshExcelInvoicePublic",
+      "description": "Pending Mesh Excel invoice metadata, lifecycle status, and append-only Operator physical scan verification attempts",
+      "type": "object",
+      "properties": {
+        "invoiceNumber": { "type": "string", "description": "Authoritative invoice number" },
+        "supplier": { "type": "string", "description": "Supplier name" },
+        "invoiceDate": { "type": "string", "description": "Authoritative worksheet invoice date (YYYY-MM-DD)" },
+        "originalFilename": { "type": "string", "description": "Uploaded Excel filename" },
+        "fileFingerprint": { "type": "string", "description": "SHA-256 hex digest of uploaded file" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_operator",
+            "operator_scanning",
+            "operator_submitted",
+            "operator_approved",
+            "stock_posting",
+            "stock_posted",
+            "needs_review",
+            "recount_requested",
+            "approved",
+            "rejected"
+          ],
+          "description": "Double verification & Stock 1 posting lifecycle status"
+        },
+        "stockPosted": { "type": "boolean", "description": "False until Operator validation completes all Stock 1 reference posts" },
+        "stockPostingId": { "type": "string", "description": "Deterministic idempotency key for Stock 1 posting" },
+        "postedReferenceCodes": { "type": "array", "description": "References already confirmed posted to Stock 1" },
+        "recountCount": { "type": "number", "description": "Number of recount requests issued" },
+        "verificationAttempts": { "type": "array", "description": "Immutable append-only history of Operator physical barcode counts & scan removal audit" }
+      },
+      "required": ["invoiceNumber", "supplier", "invoiceDate", "fileFingerprint", "status", "stockPosted"]
+    },
+    "MeshExcelInvoicePrivate": {
+      "title": "MeshExcelInvoicePrivate",
+      "description": "Immutable expected Excel Mesh invoice lines, expected totals, parse audit, validated actual scanned quantities posted to Stock 1, and per-reference posting progress",
+      "type": "object",
+      "properties": {
+        "invoiceNumber": { "type": "string", "description": "Authoritative invoice number" },
+        "fileFingerprint": { "type": "string", "description": "SHA-256 hex digest of uploaded file" },
+        "expectedLines": { "type": "array", "description": "Immutable aggregated positive Mesh lines extracted from Proforma EPP Natur" },
+        "expectedTotalQuantity": { "type": "number", "description": "Total positive Mesh PCS expected from Excel" },
+        "stockPostingStatus": { "type": "string", "enum": ["pending", "posting", "partial_failure", "posted"], "description": "Stock 1 posting state" },
+        "approvedLines": { "type": "array", "description": "Validated actual scanned quantities posted to Stock 1" },
+        "approvedTotalQuantity": { "type": "number", "description": "Total actual scanned PCS added to Stock 1" },
+        "postedReferences": { "type": "array", "description": "Per-reference Stock 1 before/after posting audit records" },
+        "stockOperationIds": { "type": "array", "description": "Transaction IDs created when posting Stock 1" }
+      },
+      "required": ["invoiceNumber", "fileFingerprint", "expectedLines", "expectedTotalQuantity", "stockPostingStatus"]
+    },
+    "MeshExcelPostLock": {
+      "title": "MeshExcelPostLock",
+      "description": "Immutable create-only lock preventing duplicate Excel imports, duplicate per-reference Stock 1 increments, or duplicate invoice finalization",
+      "type": "object",
+      "properties": {
+        "invoiceId": { "type": "string", "description": "Linked MeshExcelInvoice ID" },
+        "invoiceNumber": { "type": "string", "description": "Invoice number" },
+        "fileFingerprint": { "type": "string", "description": "SHA-256 hex digest" },
+        "lockType": { "type": "string", "enum": ["invoice_supplier", "invoice_number", "file_fingerprint", "stock_approval", "stock_ref_post"], "description": "Lock dimension" }
+      },
+      "required": ["invoiceId", "invoiceNumber", "fileFingerprint", "lockType"]
     }
   },
   "firestore": {
@@ -272,6 +335,18 @@
     "/blue_material_movements/{movementId}": {
       "schema": "BlueMaterialMovement",
       "description": "Historical audit log of Blue Material receipts and movements"
+    },
+    "/mesh_excel_invoices/{invoiceId}": {
+      "schema": "MeshExcelInvoicePublic",
+      "description": "Operator-accessible blind verification metadata and immutable verification attempts (zero expected quantities)"
+    },
+    "/mesh_excel_invoices_private/{invoiceId}": {
+      "schema": "MeshExcelInvoicePrivate",
+      "description": "Manager-only immutable expected Excel Mesh invoice lines and Stock 1 posting audit"
+    },
+    "/mesh_excel_post_locks/{lockId}": {
+      "schema": "MeshExcelPostLock",
+      "description": "Create-only atomic duplicate-posting locks for Excel Mesh Incoming"
     }
   }
 }

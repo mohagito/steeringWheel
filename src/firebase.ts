@@ -4,12 +4,13 @@ import { getAuth } from "firebase/auth";
 import { 
   initializeFirestore, 
   getFirestore, 
-  persistentLocalCache, 
-  persistentMultipleTabManager,
+  memoryLocalCache,
+  doc,
+  getDocFromServer,
   setLogLevel
 } from "firebase/firestore";
 
-// Suppress harmless internal primary lease warnings in multi-tab / iframe development environments
+// Suppress harmless internal warnings in multi-tab / iframe development environments
 if (typeof window !== "undefined") {
   try {
     setLogLevel("silent");
@@ -26,7 +27,6 @@ if (typeof window !== "undefined") {
       msg.includes("quota metric 'Free daily read units") ||
       msg.includes("Free daily read units per project")
     ) {
-      // Harmless secondary tab lease contention or free daily read quota reached; handled by local cache
       return;
     }
     originalError.apply(console, args);
@@ -63,20 +63,17 @@ const firebaseConfig = {
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(app);
 
-// Initialize Firestore with robust multi-environment resilience
+// Initialize Firestore with forced long-polling & memory cache to prevent
+// iframe WebChannel stalls and multi-tab IndexedDB lease "client is offline" errors
 let db: any;
 const firestoreDbId = firebaseConfig.firestoreDatabaseId;
-
-
 
 try {
   db = initializeFirestore(
     app,
     {
-      experimentalAutoDetectLongPolling: true,
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager()
-      })
+      experimentalForceLongPolling: true,
+      localCache: memoryLocalCache()
     },
     firestoreDbId
   );
@@ -86,6 +83,19 @@ try {
   } catch (err) {
     db = getFirestore(app);
   }
+}
+
+// Non-blocking startup connectivity check
+if (typeof window !== "undefined") {
+  (async () => {
+    try {
+      await getDocFromServer(doc(db, "test", "connection"));
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("the client is offline")) {
+        console.warn("Firestore connectivity check notice: client reported offline on initial boot.");
+      }
+    }
+  })();
 }
 
 export { db };

@@ -124,6 +124,130 @@ service cloud.firestore {
       allow create, update, delete: if isValidId(metaId);
     }
 
+    // =========================================================================
+    // SAFE EXCEL-BASED MESH INCOMING & DOUBLE VERIFICATION COLLECTIONS
+    // =========================================================================
+    // Helper: Ensures public invoice metadata documents never duplicate private expected Excel payload
+    function hasNoExpectedInvoiceFields(data) {
+      return !data.keys().hasAny([
+        'expectedLines',
+        'expectedTotalQuantity',
+        'expectedMeshRefCount',
+        'expectedReferences',
+        'comparison',
+        'rawRows',
+        'stockOperationIds',
+        'zeroQtyMeshLines',
+        'unknownOrAmbiguousRefs',
+        'approvedLines'
+      ]);
+    }
+
+    // 1. Mesh Excel Invoice Metadata, Status Lifecycle & Append-Only Operator Verification Attempts
+    match /mesh_excel_invoices/{invoiceId} {
+      allow read: if true;
+      // On Manager Excel upload/confirmation: ZERO stock is posted yet (stockPosted MUST start false)
+      allow create: if isValidId(invoiceId)
+        && hasNoExpectedInvoiceFields(request.resource.data)
+        && request.resource.data.workflowType in ['MESH_EXCEL_BLIND_VERIFICATION', 'MESH_EXCEL_DOUBLE_VERIFICATION']
+        && request.resource.data.stockPosted == false
+        && request.resource.data.status == 'pending_operator';
+      allow update: if isValidId(invoiceId)
+        && hasNoExpectedInvoiceFields(request.resource.data)
+        // Strictly immutable original Excel invoice identity (Operators can NEVER alter Excel invoice metadata)
+        && request.resource.data.fileFingerprint == resource.data.fileFingerprint
+        && request.resource.data.invoiceNumber == resource.data.invoiceNumber
+        && request.resource.data.supplier == resource.data.supplier
+        && request.resource.data.invoiceDate == resource.data.invoiceDate
+        && request.resource.data.originalFilename == resource.data.originalFilename
+        && request.resource.data.confirmedBy == resource.data.confirmedBy
+        // Valid workflow statuses
+        && request.resource.data.status in [
+          'pending_operator',
+          'operator_scanning',
+          'operator_submitted',
+          'operator_approved',
+          'stock_posting',
+          'stock_posted',
+          'needs_review',
+          'recount_requested',
+          'approved',
+          'rejected'
+        ]
+        // Verification attempts are append-only (never shrink/delete historical attempts)
+        && request.resource.data.verificationAttempts.size() >= resource.data.verificationAttempts.size()
+        // One-way stockPosted latch + atomic stock_post__<invoiceId> lock enforcement:
+        && (
+          // Case A: Already stock-posted -> permanently locked
+          (resource.data.stockPosted == true
+            && request.resource.data.stockPosted == true
+            && request.resource.data.status in ['stock_posted', 'approved'])
+          ||
+          // Case B: Still pending/scanning/posting/needs_review/recount/rejected (not yet finalized)
+          (resource.data.stockPosted == false
+            && request.resource.data.stockPosted == false
+            && !(request.resource.data.status in ['stock_posted', 'approved']))
+          ||
+          // Case C: Final single-execution completion (false -> true)
+          // MUST create/have atomic stock_post__<invoiceId> lock in the same transaction
+          (resource.data.stockPosted == false
+            && request.resource.data.stockPosted == true
+            && request.resource.data.status in ['stock_posted', 'approved']
+            && existsAfter(/databases/$(database)/documents/mesh_excel_post_locks/$('stock_post__' + invoiceId)))
+        );
+      // Preserve immutable audit trail
+      allow delete: if false;
+    }
+
+    // 2. Immutable Expected Excel Mesh Lines & Stock 1 Posting Audit
+    // Operators can READ expected lines via single-doc `get` during Double Verification,
+    // but expectedLines, expectedTotalQuantity, invoiceNumber, supplier, invoiceDate, and fileFingerprint
+    // are strictly IMMUTABLE after creation.
+    match /mesh_excel_invoices_private/{invoiceId} {
+      allow list: if false;
+      allow get: if true;
+      // On Manager Excel upload/confirmation: expected lines saved with stockPostingStatus == 'pending'
+      allow create: if isValidId(invoiceId)
+        && request.resource.data.stockPostingStatus == 'pending'
+        && request.resource.data.expectedLines is list
+        && request.resource.data.expectedLines.size() > 0;
+      // Only posting progress & audit fields may transition ('pending' -> 'posting' -> 'partial_failure'/'posted');
+      // expectedLines & original Excel identity can NEVER be modified.
+      allow update: if isValidId(invoiceId)
+        && resource.data.stockPostingStatus in ['pending', 'posting', 'partial_failure']
+        && request.resource.data.expectedLines == resource.data.expectedLines
+        && request.resource.data.expectedTotalQuantity == resource.data.expectedTotalQuantity
+        && request.resource.data.fileFingerprint == resource.data.fileFingerprint
+        && request.resource.data.invoiceNumber == resource.data.invoiceNumber
+        && request.resource.data.supplier == resource.data.supplier
+        && request.resource.data.invoiceDate == resource.data.invoiceDate
+        && (
+          request.resource.data.stockPostingStatus in ['posting', 'partial_failure']
+          || (
+            request.resource.data.stockPostingStatus == 'posted'
+            && existsAfter(/databases/$(database)/documents/mesh_excel_post_locks/$('stock_post__' + invoiceId))
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 3. Atomic Import, Per-Reference Stock 1 Post & Final Invoice Post Locks (create-only, strictly immutable)
+    match /mesh_excel_post_locks/{lockId} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isValidId(lockId)
+        && request.resource.data.invoiceId is string
+        && request.resource.data.fileFingerprint is string
+        && request.resource.data.lockType in [
+          'invoice_supplier',
+          'invoice_number',
+          'file_fingerprint',
+          'stock_approval',
+          'stock_ref_post'
+        ];
+      allow update, delete: if false;
+    }
+
     match /test/{testId} {
       allow read: if true;
     }

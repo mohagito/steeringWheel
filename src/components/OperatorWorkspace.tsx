@@ -1,21 +1,55 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
-import { Box, Adjustment, User, Reference, ReceivingInvoice, ScannedInvoiceBox, ScannedTransferItem } from "../types";
+import {
+  Box,
+  Adjustment,
+  User,
+  Reference,
+  ReceivingInvoice,
+  ScannedInvoiceBox,
+  ScannedTransferItem,
+  MeshExcelInvoicePublic,
+  MeshExcelInvoicePrivate,
+  MeshExcelVerificationItem,
+  MeshExcelScanCorrectionRecord
+} from "../types";
 import { doc, getDoc, writeBatch, serverTimestamp } from "firebase/firestore";
 import { db } from "../firebase";
 import { 
-  Scan, Check, AlertCircle, RefreshCw, FileText, User as UserIcon, Sparkles, ArrowRight, Layers, Box as BoxIcon, RotateCcw, Eraser, Trash2, CheckCircle2, XCircle, Edit3, Save, X, PlusCircle, Search, Barcode, AlertTriangle, Clock, Truck
+  Scan, Check, AlertCircle, RefreshCw, FileText, User as UserIcon, Sparkles, ArrowRight, Layers, Box as BoxIcon, RotateCcw, Eraser, Trash2, CheckCircle2, XCircle, Edit3, Save, X, PlusCircle, Search, Barcode, AlertTriangle, Clock, Truck, FileSpreadsheet, ShieldCheck, Camera
 } from "lucide-react";
+import { Html5Qrcode } from "html5-qrcode";
 import { CustomReferenceSelect } from "./CustomReferenceSelect";
 import IncomingReceiptModal from "./IncomingReceiptModal";
 import Swal from "sweetalert2";
 import { formatSystemTime } from "../utils/timeUtils";
-import { executeProtectedStockOperation, executeProtectedTransfer } from "../services/protectionLayer";
+import {
+  executeProtectedStockOperation,
+  executeProtectedTransfer,
+  executeProtectedReturnS3toS1,
+  findDuplicateInvoiceMatch,
+  checkDuplicateInvoiceAcrossSystem,
+  normalizeInvoiceNumberKey
+} from "../services/protectionLayer";
+import {
+  fetchExpectedInvoiceForVerification,
+  markInvoiceOperatorScanning,
+  computeMeshExcelComparison,
+  validateOperatorAndPostStock1,
+  recoverPartialMeshExcelStockPosting,
+  aggregateVerificationItems
+} from "../services/meshExcelWorkflowService";
+import {
+  validateHardwareScanCadence,
+  parseBlindScanPayload,
+  KeystrokeSample
+} from "../services/blindBarcodeParser";
 
 interface OperatorWorkspaceProps {
   boxes: Box[];
   adjustments: Adjustment[];
   references: Reference[];
   invoices?: ReceivingInvoice[];
+  meshExcelInvoices?: MeshExcelInvoicePublic[];
   currentUser: User;
   onSubmitAdjustment: (adjustmentData: Omit<Adjustment, "id" | "timestamp" | "status">) => Promise<void>;
   onSavePendingInvoice?: (invoice: ReceivingInvoice) => Promise<void>;
@@ -30,6 +64,7 @@ export default function OperatorWorkspace({
   adjustments = [], 
   references = [], 
   invoices = [],
+  meshExcelInvoices = [],
   currentUser, 
   onSubmitAdjustment,
   onSavePendingInvoice,
@@ -50,11 +85,11 @@ export default function OperatorWorkspace({
     return "";
   });
   
-  // Operation Mode: INTAKE (New Truck) vs TRANSFER (Pegadas) vs RETURN vs INCOMPLETA
-  const [opMode, setOpMode] = useState<"INTAKE" | "TRANSFER" | "RETURN" | "INCOMPLETA">(() => {
+  // Operation Mode: INTAKE (New Truck) vs TRANSFER (Pegadas) vs RETURN (S2=>S1) vs RETURN_S3 (S3=>S1) vs INCOMPLETA
+  const [opMode, setOpMode] = useState<"INTAKE" | "TRANSFER" | "RETURN" | "RETURN_S3" | "INCOMPLETA">(() => {
     try {
       const saved = localStorage.getItem("op_selected_mode");
-      if (saved === "INTAKE" || saved === "TRANSFER" || saved === "RETURN" || saved === "INCOMPLETA") {
+      if (saved === "INTAKE" || saved === "TRANSFER" || saved === "RETURN" || saved === "RETURN_S3" || saved === "INCOMPLETA") {
         return saved;
       }
     } catch (e) {}
@@ -123,6 +158,197 @@ export default function OperatorWorkspace({
   const [editPegadasQty, setEditPegadasQty] = useState("");
   const [editPegadasRef, setEditPegadasRef] = useState("");
 
+  // Excel-Based Mesh Incoming Double Verification States (Visible Expected Lines + Physical Barcode Scanning -> Stock 1 on Operator Validation)
+  const [selectedBlindInvoiceId, setSelectedBlindInvoiceId] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem("epp_op_selected_excel_invoice") || null;
+    } catch {
+      return null;
+    }
+  });
+  const [selectedExpectedInvoice, setSelectedExpectedInvoice] = useState<MeshExcelInvoicePrivate | null>(null);
+  const [loadingExpectedInvoice, setLoadingExpectedInvoice] = useState(false);
+  const [expectedLoadError, setExpectedLoadError] = useState<string | null>(null);
+  const [blindScannedItems, setBlindScannedItems] = useState<MeshExcelVerificationItem[]>([]);
+  const [scanCorrectionHistory, setScanCorrectionHistory] = useState<MeshExcelScanCorrectionRecord[]>([]);
+  const [flaggedScanNotices, setFlaggedScanNotices] = useState<{ id: string; raw: string; message: string; at: string }[]>([]);
+  const [pendingBlindRef, setPendingBlindRef] = useState<Reference | null>(null);
+  const [blindScannerFocused, setBlindScannerFocused] = useState(false);
+  const [blindQtyFocused, setBlindQtyFocused] = useState(false);
+  const [isBlindCameraOpen, setIsBlindCameraOpen] = useState(false);
+  const [blindCameraError, setBlindCameraError] = useState("");
+  const [submittingBlind, setSubmittingBlind] = useState(false);
+  const [recoveringPartial, setRecoveringPartial] = useState(false);
+
+  // Final Review Recap Modal state (Operator Double-Verification Confirmation)
+  const [isRecapModalOpen, setIsRecapModalOpen] = useState(false);
+  const [recapConfirmedChecked, setRecapConfirmedChecked] = useState(false);
+  const [recapDiscrepancyNote, setRecapDiscrepancyNote] = useState("");
+
+  const blindScannerRef = useRef<HTMLInputElement>(null);
+  const blindQtyInputRef = useRef<HTMLInputElement>(null);
+  const lastAutoJumpToQtyAtRef = useRef<number>(0);
+  const blindKeystrokeBufferRef = useRef<KeystrokeSample[]>([]);
+  const loadedBlindInvoiceKeyRef = useRef<string | null>(null);
+  const submittingBlindRef = useRef(false);
+  const blindLastScanRef = useRef<{ payload: string; timestamp: number } | null>(null);
+  const blindCameraInstanceRef = useRef<Html5Qrcode | null>(null);
+
+  // Pending Mesh Excel invoices awaiting Operator scanning, recount, or partial posting recovery
+  const pendingBlindExcelInvoices = useMemo(
+    () =>
+      meshExcelInvoices.filter(
+        (inv) =>
+          !inv.stockPosted &&
+          (inv.status === "pending_operator" ||
+            inv.status === "operator_scanning" ||
+            inv.status === "recount_requested" ||
+            inv.status === "needs_review")
+      ),
+    [meshExcelInvoices]
+  );
+
+  const selectedBlindInvoice = useMemo(
+    () => pendingBlindExcelInvoices.find((inv) => inv.id === selectedBlindInvoiceId) || null,
+    [pendingBlindExcelInvoices, selectedBlindInvoiceId]
+  );
+
+  // Scoped storage key includes attempt/recount version so Manager recounts always start with a clean scan draft
+  const activeDraftStorageKey = useMemo(() => {
+    if (!selectedBlindInvoiceId) return null;
+    const inv = meshExcelInvoices.find((i) => i.id === selectedBlindInvoiceId);
+    const ver = inv ? `r${inv.recountCount || 0}_a${inv.latestAttemptNumber || 0}` : "r0_a0";
+    return `${selectedBlindInvoiceId}__${ver}`;
+  }, [selectedBlindInvoiceId, meshExcelInvoices]);
+
+  useEffect(() => {
+    try {
+      if (selectedBlindInvoiceId) {
+        sessionStorage.setItem("epp_op_selected_excel_invoice", selectedBlindInvoiceId);
+      } else {
+        sessionStorage.removeItem("epp_op_selected_excel_invoice");
+      }
+    } catch {}
+  }, [selectedBlindInvoiceId]);
+
+  // Load immutable expected Excel lines + local draft scans when an Operator selects a pending invoice
+  useEffect(() => {
+    loadedBlindInvoiceKeyRef.current = null;
+    setPendingBlindRef(null);
+    blindKeystrokeBufferRef.current = [];
+    setIsBlindCameraOpen(false);
+    setBlindCameraError("");
+    setFlaggedScanNotices([]);
+    setIsRecapModalOpen(false);
+    setRecapConfirmedChecked(false);
+    setRecapDiscrepancyNote("");
+
+    if (!selectedBlindInvoiceId || !activeDraftStorageKey) {
+      setBlindScannedItems([]);
+      setScanCorrectionHistory([]);
+      setSelectedExpectedInvoice(null);
+      setExpectedLoadError(null);
+      setLoadingExpectedInvoice(false);
+      return;
+    }
+
+    const selectedInvObj = meshExcelInvoices.find((i) => i.id === selectedBlindInvoiceId);
+    const allowLegacyDraftFallback =
+      (selectedInvObj?.recountCount || 0) === 0 && (selectedInvObj?.latestAttemptNumber || 0) === 0;
+
+    try {
+      const saved =
+        localStorage.getItem(`op_blind_verify_${activeDraftStorageKey}`) ??
+        (allowLegacyDraftFallback ? localStorage.getItem(`op_blind_verify_${selectedBlindInvoiceId}`) : null);
+      const parsed: MeshExcelVerificationItem[] = saved ? JSON.parse(saved) : [];
+      setBlindScannedItems(
+        Array.isArray(parsed) ? parsed.filter((it) => it.entryMethod === "scan") : []
+      );
+    } catch (e) {
+      setBlindScannedItems([]);
+    }
+
+    try {
+      const savedCorr =
+        localStorage.getItem(`op_scan_corrections_${activeDraftStorageKey}`) ??
+        (allowLegacyDraftFallback ? localStorage.getItem(`op_scan_corrections_${selectedBlindInvoiceId}`) : null);
+      const parsedCorr: MeshExcelScanCorrectionRecord[] = savedCorr ? JSON.parse(savedCorr) : [];
+      setScanCorrectionHistory(Array.isArray(parsedCorr) ? parsedCorr : []);
+    } catch (e) {
+      setScanCorrectionHistory([]);
+    }
+
+    loadedBlindInvoiceKeyRef.current = activeDraftStorageKey;
+
+    let cancelled = false;
+    setLoadingExpectedInvoice(true);
+    setExpectedLoadError(null);
+
+    fetchExpectedInvoiceForVerification(selectedBlindInvoiceId, currentUser)
+      .then((priv) => {
+        if (cancelled) return;
+        if (!priv) {
+          setExpectedLoadError("Expected Excel Mesh lines could not be loaded for this invoice.");
+          setSelectedExpectedInvoice(null);
+        } else {
+          setSelectedExpectedInvoice(priv);
+        }
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setExpectedLoadError(err?.message || "Failed to load expected Excel invoice lines.");
+        setSelectedExpectedInvoice(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingExpectedInvoice(false);
+      });
+
+    // Mark invoice as operator_scanning if currently pending_operator (0 stock impact)
+    const activeInv = meshExcelInvoices.find((i) => i.id === selectedBlindInvoiceId);
+    if (activeInv && activeInv.status === "pending_operator") {
+      markInvoiceOperatorScanning(selectedBlindInvoiceId, currentUser).catch(() => {});
+    }
+
+    setTimeout(() => blindScannerRef.current?.focus(), 80);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBlindInvoiceId, activeDraftStorageKey, currentUser]);
+
+  useEffect(() => {
+    if (!activeDraftStorageKey || loadedBlindInvoiceKeyRef.current !== activeDraftStorageKey) return;
+    try {
+      localStorage.setItem(`op_blind_verify_${activeDraftStorageKey}`, JSON.stringify(blindScannedItems));
+    } catch (e) {}
+  }, [activeDraftStorageKey, blindScannedItems]);
+
+  useEffect(() => {
+    if (!activeDraftStorageKey || loadedBlindInvoiceKeyRef.current !== activeDraftStorageKey) return;
+    try {
+      localStorage.setItem(`op_scan_corrections_${activeDraftStorageKey}`, JSON.stringify(scanCorrectionHistory));
+    } catch (e) {}
+  }, [activeDraftStorageKey, scanCorrectionHistory]);
+
+  const expectedRefCodes = useMemo(
+    () => (selectedExpectedInvoice?.expectedLines || []).map((l) => l.reference.trim().toUpperCase()),
+    [selectedExpectedInvoice]
+  );
+
+  const liveComparison = useMemo(() => {
+    if (!selectedExpectedInvoice) return null;
+    return computeMeshExcelComparison(selectedExpectedInvoice.expectedLines, blindScannedItems, references);
+  }, [selectedExpectedInvoice, blindScannedItems, references]);
+
+  const blindTotalQuantity = useMemo(
+    () => blindScannedItems.reduce((sum, item) => sum + item.quantity, 0),
+    [blindScannedItems]
+  );
+
+  const blindRefBreakdown = useMemo(
+    () => aggregateVerificationItems(blindScannedItems),
+    [blindScannedItems]
+  );
+
   // Input Refs for hands-free barcode wedge flow
   const invoiceRef = useRef<HTMLInputElement>(null);
   const referenceRef = useRef<HTMLInputElement>(null);
@@ -170,17 +396,66 @@ export default function OperatorWorkspace({
   };
   const playErrorBeep = () => playBeep(220, 0.3, "sawtooth");
 
-  // Default focus on mount
+  // Default focus on mount & mode switches
   useEffect(() => {
     const focusTimer = setTimeout(() => {
-      if (opMode === "INTAKE" && !invoiceNumber.trim()) {
+      if (selectedBlindInvoice) {
+        if (pendingBlindRef) {
+          blindQtyInputRef.current?.focus();
+        } else {
+          blindScannerRef.current?.focus();
+        }
+      } else if (opMode === "INTAKE" && !invoiceNumber.trim()) {
         invoiceRef.current?.focus();
       } else {
         referenceRef.current?.focus();
       }
-    }, 150);
+    }, 120);
     return () => clearTimeout(focusTimer);
-  }, [opMode]);
+  }, [opMode, selectedBlindInvoice?.id]);
+
+  // Automatic cursor handoff in Double Verification:
+  // No pending ref -> cursor in Reference input; Reference scanned -> cursor automatically jumps to Quantity input
+  useEffect(() => {
+    if (!selectedBlindInvoice || isRecapModalOpen || loadingExpectedInvoice) return;
+    const t = setTimeout(() => {
+      if (pendingBlindRef) {
+        blindQtyInputRef.current?.focus();
+      } else {
+        blindScannerRef.current?.focus();
+      }
+    }, 30);
+    return () => clearTimeout(t);
+  }, [selectedBlindInvoice?.id, pendingBlindRef, isRecapModalOpen, loadingExpectedInvoice]);
+
+  // Hands-free global scanner rescue: if focus drifts outside an input while scanning an invoice,
+  // pulling the barcode scanner trigger immediately routes focus + first char to the active scanner input.
+  useEffect(() => {
+    if (!selectedBlindInvoice || isRecapModalOpen) return;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector(".swal2-container")) return;
+      const active = document.activeElement as HTMLElement | null;
+      const tag = active?.tagName?.toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active?.isContentEditable) {
+        return;
+      }
+      if (e.key.length === 1) {
+        e.preventDefault();
+        const target = pendingBlindRef ? blindQtyInputRef.current : blindScannerRef.current;
+        target?.focus();
+        const now = performance.now();
+        const buf = blindKeystrokeBufferRef.current;
+        if (buf.length > 0 && now - buf[buf.length - 1].timestamp > 250) {
+          blindKeystrokeBufferRef.current = [{ char: e.key, timestamp: now }];
+        } else {
+          buf.push({ char: e.key, timestamp: now });
+        }
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown);
+  }, [selectedBlindInvoice?.id, pendingBlindRef, isRecapModalOpen]);
 
   // SMART REFERENCE MATCHING LOGIC
   // Solves scanner hardware issues where scanners prepend extra characters (e.g. "+123456", "%REF", etc.)
@@ -234,17 +509,17 @@ export default function OperatorWorkspace({
 
   // Active Pending Invoice Session from props (for INTAKE mode)
   const remotePendingInvoice = useMemo(() => {
-    const cleanInv = invoiceNumber.trim().toUpperCase();
-    if (!cleanInv || !invoices) return null;
-    return invoices.find(inv => inv.invoiceNumber.toUpperCase() === cleanInv && inv.status === "pending") || null;
+    const cleanKey = normalizeInvoiceNumberKey(invoiceNumber);
+    if (!cleanKey || !invoices) return null;
+    return invoices.find(inv => normalizeInvoiceNumberKey(inv.invoiceNumber) === cleanKey && inv.status === "pending") || null;
   }, [invoices, invoiceNumber]);
 
   // Merge remote and optimistic local state
   const activePendingInvoice = useMemo(() => {
-    const cleanInv = invoiceNumber.trim().toUpperCase();
-    if (!cleanInv) return null;
+    const cleanKey = normalizeInvoiceNumberKey(invoiceNumber);
+    if (!cleanKey) return null;
 
-    if (localPendingInvoice && localPendingInvoice.invoiceNumber.toUpperCase() === cleanInv && localPendingInvoice.status === "pending") {
+    if (localPendingInvoice && normalizeInvoiceNumberKey(localPendingInvoice.invoiceNumber) === cleanKey && localPendingInvoice.status === "pending") {
       if (remotePendingInvoice && remotePendingInvoice.items && localPendingInvoice.items && remotePendingInvoice.items.length >= localPendingInvoice.items.length) {
         return remotePendingInvoice;
       }
@@ -252,6 +527,17 @@ export default function OperatorWorkspace({
     }
     return remotePendingInvoice;
   }, [localPendingInvoice, remotePendingInvoice, invoiceNumber]);
+
+  // Real-time Duplicate Invoice Number Detector (blocks already-approved invoices & Mesh Excel invoices)
+  const duplicateInvoiceConflict = useMemo(() => {
+    if (opMode !== "INTAKE") return { isDuplicate: false as const };
+    const cleanKey = normalizeInvoiceNumberKey(invoiceNumber);
+    if (!cleanKey) return { isDuplicate: false as const };
+    return findDuplicateInvoiceMatch(invoiceNumber, invoices || [], meshExcelInvoices || [], {
+      excludeInvoiceId: activePendingInvoice?.id,
+      allowSamePendingInvoiceNumber: true
+    });
+  }, [opMode, invoiceNumber, invoices, meshExcelInvoices, activePendingInvoice?.id]);
 
   // Active Invoice Totals grouped by reference
   const activeInvoiceRefBreakdown = useMemo(() => {
@@ -306,10 +592,15 @@ export default function OperatorWorkspace({
     return pegadasBatch.reduce((sum, item) => sum + item.quantity, 0);
   }, [pegadasBatch]);
 
-  // Handle Enter key on Invoice Input -> jump to Reference
+  // Handle Enter key on Invoice Input -> block duplicates, otherwise jump to Reference
   const handleInvoiceKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
+      if (opMode === "INTAKE" && duplicateInvoiceConflict.isDuplicate) {
+        setErrorMsg(duplicateInvoiceConflict.reason || `Invoice "${invoiceNumber.trim().toUpperCase()}" already exists. Duplicate entry is blocked.`);
+        playErrorBeep();
+        return;
+      }
       if (invoiceNumber.trim() || opMode === "INCOMPLETA") {
         playScanBeep();
         referenceRef.current?.focus();
@@ -373,15 +664,23 @@ export default function OperatorWorkspace({
 
     const upper = val.trim().toUpperCase();
 
-    // 1. Direct exact match
+    // 1. Direct exact match -> auto-jump cursor to Quantity input if unambiguous
     const directMatch = references.find(r => r.code.toUpperCase() === upper);
     if (directMatch) {
       setReferenceCode(directMatch.code);
       setAutoCorrectNotice("");
+      const hasLongerPrefix = references.some(
+        (r) => r.code.toUpperCase() !== upper && r.code.toUpperCase().startsWith(upper)
+      );
+      if (!hasLongerPrefix) {
+        lastAutoJumpToQtyAtRef.current = Date.now();
+        playScanBeep();
+        setTimeout(() => quantityRef.current?.focus(), 20);
+      }
       return;
     }
 
-    // 2. Extra 1st character removal auto-correction
+    // 2. Extra 1st character removal auto-correction -> auto-jump cursor to Quantity input
     if (upper.length > 1) {
       const strippedFirst = upper.slice(1);
       const matchFirst = references.find(r => r.code.toUpperCase() === strippedFirst);
@@ -389,6 +688,8 @@ export default function OperatorWorkspace({
         setReferenceCode(matchFirst.code);
         setAutoCorrectNotice(`Scanner prefix '${upper[0]}' auto-removed ➔ "${matchFirst.code}"`);
         playScanBeep();
+        lastAutoJumpToQtyAtRef.current = Date.now();
+        setTimeout(() => quantityRef.current?.focus(), 20);
         return;
       }
     }
@@ -426,6 +727,10 @@ export default function OperatorWorkspace({
   const handleQuantityKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
+      // Ignore trailing Enter sent by barcode scanner immediately after auto-jumping from Reference input
+      if (!quantity.trim() && Date.now() - lastAutoJumpToQtyAtRef.current < 300) {
+        return;
+      }
       const qtyVal = parseInt(quantity);
       if (isNaN(qtyVal) || qtyVal <= 0) {
         setErrorMsg("Please scan or enter a valid Quantity.");
@@ -443,6 +748,14 @@ export default function OperatorWorkspace({
     setAutoCorrectNotice("");
 
     let cleanInvoice = invoiceNumber.trim().toUpperCase();
+    const isBlindVerificationActive = opMode === "INTAKE" && Boolean(selectedBlindInvoice);
+
+    if (isBlindVerificationActive) {
+      setErrorMsg("Manual entry is disabled for Pending Invoice Verification. Please scan physical barcodes only.");
+      playErrorBeep();
+      return;
+    }
+
     if (opMode === "INTAKE" && !cleanInvoice) {
       setErrorMsg("Please type or scan the Invoice / Delivery Note Number first.");
       invoiceRef.current?.focus();
@@ -450,7 +763,23 @@ export default function OperatorWorkspace({
       return;
     }
 
-    if (opMode === "INTAKE" && !destinationStock) {
+    if (opMode === "INTAKE" && duplicateInvoiceConflict.isDuplicate) {
+      const msg =
+        duplicateInvoiceConflict.reason ||
+        `Invoice "${cleanInvoice}" already exists. You cannot add the same invoice twice.`;
+      setErrorMsg(msg);
+      invoiceRef.current?.focus();
+      playErrorBeep();
+      await Swal.fire({
+        icon: "error",
+        title: "Duplicate Invoice Blocked",
+        text: msg,
+        confirmButtonColor: "#e11d48"
+      });
+      return;
+    }
+
+    if (opMode === "INTAKE" && !isBlindVerificationActive && !destinationStock) {
       setErrorMsg("Please select the destination stock (Stock 1 or Stock 3).");
       playErrorBeep();
       return;
@@ -458,7 +787,7 @@ export default function OperatorWorkspace({
 
     const rawRef = referenceCode.trim();
     const expectedQtyVal = parseInt(quantity);
-    const actualQtyVal = (opMode === "TRANSFER" || opMode === "RETURN" || opMode === "INCOMPLETA")
+    const actualQtyVal = (opMode === "TRANSFER" || opMode === "RETURN" || opMode === "RETURN_S3" || opMode === "INCOMPLETA")
       ? expectedQtyVal
       : (actualQuantity.trim() !== "" ? parseInt(actualQuantity) : expectedQtyVal);
 
@@ -560,6 +889,17 @@ export default function OperatorWorkspace({
 
         playSuccessBeep();
         setSuccessMsg(`SUCCESS: Returned ${returnQty} pcs of ${refData.code} from Stock 2 back to Stock 1 (Not Touched).`);
+      } else if (opMode === "RETURN_S3") {
+        // RETURN S3 => S1 MODE: Atomically return from Stock 3 back to Stock 1 via Protection Layer
+        const returnQty = actualQtyVal;
+        await executeProtectedReturnS3toS1(
+          refData.code,
+          returnQty,
+          currentUser.fullName
+        );
+
+        playSuccessBeep();
+        setSuccessMsg(`SUCCESS: Returned ${returnQty} pcs of ${refData.code} from Stock 3 back to Stock 1 (Not Touched).`);
       } else if (opMode === "INCOMPLETA") {
         // INCOMPLETA MODE: Remove directly from Stock 1 via Protection Layer
         const incompletQty = expectedQtyVal;
@@ -622,6 +962,27 @@ export default function OperatorWorkspace({
         setSuccessMsg(`SUCCESS [INCOMPLETA]: Removed ${incompletQty} pcs of ${refData.code} from Stock 1${optInvoice ? ` (Invoice: ${optInvoice})` : ""}.`);
       } else {
         // INTAKE MODE: INVOICE-BASED RECEIVING
+        // Authoritative live Firestore duplicate check before adding/saving any box
+        const serverDupCheck = await checkDuplicateInvoiceAcrossSystem(cleanInvoice, {
+          excludeInvoiceId: activePendingInvoice?.id,
+          allowSamePendingInvoiceNumber: true
+        });
+        if (serverDupCheck.isDuplicate) {
+          const dupMsg =
+            serverDupCheck.reason ||
+            `Invoice "${cleanInvoice}" already exists in the system. Duplicate entry is blocked.`;
+          setErrorMsg(dupMsg);
+          playErrorBeep();
+          await Swal.fire({
+            icon: "error",
+            title: "Duplicate Invoice Blocked",
+            text: dupMsg,
+            confirmButtonColor: "#e11d48"
+          });
+          setSubmitting(false);
+          return;
+        }
+
         const diff = actualQtyVal - expectedQtyVal;
         const safeInvoiceSlug = cleanInvoice.replace(/[\/\\]/g, "-").replace(/\s+/g, "_");
         const boxBarcode = `BOX-${finalCode}-${safeInvoiceSlug}-${Date.now().toString().slice(-4)}`;
@@ -810,6 +1171,25 @@ export default function OperatorWorkspace({
     setSuccessMsg("");
 
     try {
+      const dupCheck = await checkDuplicateInvoiceAcrossSystem(activePendingInvoice.invoiceNumber, {
+        excludeInvoiceId: activePendingInvoice.id
+      });
+      if (dupCheck.isDuplicate) {
+        const dupMsg =
+          dupCheck.reason ||
+          `Invoice "${activePendingInvoice.invoiceNumber}" already exists in the system. Duplicate approval blocked.`;
+        setErrorMsg(dupMsg);
+        playErrorBeep();
+        await Swal.fire({
+          icon: "error",
+          title: "Duplicate Invoice Blocked",
+          text: dupMsg,
+          confirmButtonColor: "#e11d48"
+        });
+        setApprovingInvoice(false);
+        return;
+      }
+
       if (onApproveInvoice) {
         await onApproveInvoice(activePendingInvoice.id);
       }
@@ -907,6 +1287,413 @@ export default function OperatorWorkspace({
       playErrorBeep();
     } finally {
       setCancellingInvoice(false);
+    }
+  };
+
+  // ----------------------------------------------------
+  // DOUBLE VERIFICATION ACTIONS (EXCEL MESH INCOMING — PHYSICAL BARCODE SCANNING)
+  // Expected lines visible (read-only); Stock 1 updates ONLY upon Operator final validation
+  // ----------------------------------------------------
+  const processBlindBarcodePayload = (rawPayload: string) => {
+    if (!selectedBlindInvoice) return;
+    if (selectedBlindInvoice.status === "needs_review") {
+      setErrorMsg("This invoice has a partial Stock 1 posting. Use the Safe Recovery button below.");
+      playErrorBeep();
+      return;
+    }
+    setErrorMsg("");
+    setSuccessMsg("");
+    setAutoCorrectNotice("");
+
+    const parsed = parseBlindScanPayload({
+      rawPayload,
+      references,
+      pendingReference: pendingBlindRef,
+      existingItems: blindScannedItems,
+      lastScanInfo: blindLastScanRef.current,
+      expectedReferenceCodes: expectedRefCodes
+    });
+
+    blindLastScanRef.current = {
+      payload: rawPayload.trim().toUpperCase(),
+      timestamp: Date.now()
+    };
+
+    if (parsed.kind === "error") {
+      const errText = parsed.error || "Invalid barcode scan.";
+      setErrorMsg(errText);
+      setFlaggedScanNotices((prev) => [
+        {
+          id: `flg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          raw: rawPayload.trim(),
+          message: errText,
+          at: new Date().toISOString()
+        },
+        ...prev.slice(0, 4)
+      ]);
+      playErrorBeep();
+      return;
+    }
+
+    if (parsed.correctedNotice) {
+      setAutoCorrectNotice(parsed.correctedNotice);
+    }
+
+    if (parsed.kind === "pending_reference" && parsed.reference) {
+      setPendingBlindRef(parsed.reference);
+      playScanBeep();
+      setSuccessMsg(
+        parsed.isUnexpectedRef
+          ? `UNEXPECTED MESH REF SCANNED: ${parsed.reference.code} (not on Excel invoice) — Scan QUANTITY barcode now.`
+          : `REFERENCE SCANNED: ${parsed.reference.code} — Cursor moved to Quantity. Scan QUANTITY barcode now.`
+      );
+      setTimeout(() => blindQtyInputRef.current?.focus(), 20);
+      return;
+    }
+
+    if (parsed.kind === "complete_box" && parsed.reference && parsed.quantity) {
+      const safeInvSlug = selectedBlindInvoice.invoiceNumber
+        .replace(/[\/\\]/g, "-")
+        .replace(/\s+/g, "_");
+      const nowIso = new Date().toISOString();
+      const newBlindItem: MeshExcelVerificationItem = {
+        id: `bscan-${parsed.reference.code}-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5)}`,
+        reference: parsed.reference.code,
+        quantity: parsed.quantity,
+        scannedAt: nowIso,
+        description: parsed.reference.description || "",
+        boxBarcode:
+          parsed.boxSerial ||
+          `SCAN-${parsed.reference.code}-${safeInvSlug}-${Date.now().toString().slice(-4)}`,
+        rawBarcode: parsed.rawBarcode,
+        boxSerial: parsed.boxSerial,
+        entryMethod: "scan"
+      };
+
+      setBlindScannedItems((prev) => {
+        const next = [newBlindItem, ...prev];
+        const nextTotal = next.reduce((s, i) => s + i.quantity, 0);
+        setSuccessMsg(
+          parsed.isUnexpectedRef
+            ? `UNEXPECTED MESH BOX SCANNED: ${parsed.reference!.code} (${parsed.quantity} PCS) — Not listed on Excel invoice! Highlighted in live comparison (Total: ${nextTotal.toLocaleString()} PCS).`
+            : `BOX SCANNED: ${parsed.reference!.code} (${parsed.quantity} PCS) recorded for Invoice ${selectedBlindInvoice.invoiceNumber}. Total scanned: ${next.length} scan(s) / ${nextTotal.toLocaleString()} PCS.`
+        );
+        return next;
+      });
+      setPendingBlindRef(null);
+      playSuccessBeep();
+      setTimeout(() => blindScannerRef.current?.focus(), 20);
+    }
+  };
+
+  // Dedicated HID Hardware Barcode Scanner keystroke-cadence listener (blocks manual typing & paste)
+  const handleBlindScannerKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!selectedBlindInvoice) return;
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      blindKeystrokeBufferRef.current = [];
+      setPendingBlindRef(null);
+      setErrorMsg("");
+      setTimeout(() => blindScannerRef.current?.focus(), 20);
+      return;
+    }
+
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      const samples = blindKeystrokeBufferRef.current;
+      blindKeystrokeBufferRef.current = [];
+
+      const cadence = validateHardwareScanCadence(samples);
+      if (!cadence.isHardwareScan) {
+        setErrorMsg(
+          cadence.reason ||
+            "Manual keyboard entry is disabled for Pending Invoice Verification. Use the physical barcode scanner."
+        );
+        playErrorBeep();
+        return;
+      }
+
+      const rawPayload = samples.map((s) => s.char).join("").trim();
+      processBlindBarcodePayload(rawPayload);
+      return;
+    }
+
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      const now = performance.now();
+      const buf = blindKeystrokeBufferRef.current;
+      if (buf.length > 0 && now - buf[buf.length - 1].timestamp > 250) {
+        // Stale keystroke from slow human typing: start fresh burst
+        blindKeystrokeBufferRef.current = [{ char: e.key, timestamp: now }];
+      } else {
+        buf.push({ char: e.key, timestamp: now });
+      }
+      return;
+    }
+
+    if (e.key === "Backspace" || e.key === "Delete") {
+      e.preventDefault();
+      blindKeystrokeBufferRef.current = [];
+    }
+  };
+
+  // Optional Camera Barcode Scanner lifecycle for Blind Verification Mode
+  const blindPayloadHandlerRef = useRef(processBlindBarcodePayload);
+  blindPayloadHandlerRef.current = processBlindBarcodePayload;
+
+  useEffect(() => {
+    if (!isBlindCameraOpen || !selectedBlindInvoice) return;
+
+    let cancelled = false;
+    const readerId = "op-blind-camera-reader";
+    setBlindCameraError("");
+
+    const startCamera = async () => {
+      try {
+        const scanner = new Html5Qrcode(readerId);
+        blindCameraInstanceRef.current = scanner;
+        await scanner.start(
+          { facingMode: "environment" },
+          { fps: 10, qrbox: { width: 240, height: 140 } },
+          (decodedText) => {
+            if (!cancelled && decodedText) {
+              blindPayloadHandlerRef.current(decodedText);
+            }
+          },
+          () => {}
+        );
+      } catch (err: any) {
+        if (!cancelled) {
+          setBlindCameraError(
+            err?.message || "Camera scanner could not start. Use your USB/Bluetooth barcode scanner."
+          );
+          setIsBlindCameraOpen(false);
+        }
+      }
+    };
+
+    startCamera();
+
+    return () => {
+      cancelled = true;
+      const inst = blindCameraInstanceRef.current;
+      blindCameraInstanceRef.current = null;
+      if (inst) {
+        inst
+          .stop()
+          .catch(() => {})
+          .finally(() => {
+            try {
+              inst.clear();
+            } catch {}
+          });
+      }
+    };
+  }, [isBlindCameraOpen, selectedBlindInvoice?.id]);
+
+  // Controlled removal of an erroneous scan with mandatory reason & immutable audit trail (NO manual edit!)
+  const handleRemoveBlindItem = async (item: MeshExcelVerificationItem) => {
+    const res = await Swal.fire({
+      title: "Remove Scanned Box?",
+      html: `
+        <div style="text-align:left;font-size:12px;font-family:monospace;background:#f8fafc;padding:10px;border-radius:8px;border:1px solid #e2e8f0;margin-bottom:8px;">
+          <p><strong>Reference:</strong> ${item.reference}</p>
+          <p><strong>Quantity:</strong> ${item.quantity} PCS</p>
+          ${item.boxSerial ? `<p><strong>Box Serial:</strong> ${item.boxSerial}</p>` : ""}
+        </div>
+        <p style="font-size:11px;color:#475569;text-align:left;">This removal will be recorded in the verification correction audit trail. Rescan the physical barcode if needed.</p>
+      `,
+      input: "text",
+      inputLabel: "Reason for removing this scan (required)",
+      inputPlaceholder: "e.g., Wrong box scanned / Damaged box / Accidental scan",
+      inputValidator: (value) => {
+        if (!value || !value.trim()) {
+          return "Please enter a brief reason for the audit log.";
+        }
+        return null;
+      },
+      icon: "warning",
+      showCancelButton: true,
+      confirmButtonColor: "#e11d48",
+      cancelButtonColor: "#64748b",
+      confirmButtonText: "Remove & Log Correction"
+    });
+
+    if (!res.isConfirmed || !res.value) return;
+
+    const correctionRecord: MeshExcelScanCorrectionRecord = {
+      id: `corr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      removedItemId: item.id,
+      reference: item.reference,
+      quantity: item.quantity,
+      boxSerial: item.boxSerial,
+      rawBarcode: item.rawBarcode,
+      removedBy: currentUser.fullName,
+      removedById: currentUser.id,
+      removedAt: new Date().toISOString(),
+      reason: String(res.value).trim()
+    };
+
+    setBlindScannedItems((prev) => prev.filter((it) => it.id !== item.id));
+    setScanCorrectionHistory((prev) => [correctionRecord, ...prev]);
+    playScanBeep();
+    setSuccessMsg(`Removed scan ${item.reference} (${item.quantity} PCS) and logged correction in audit trail.`);
+    setTimeout(() => blindScannerRef.current?.focus(), 40);
+  };
+
+  // Opens Final Review & Validation Recap Modal (NO stock modified until Operator confirms inside modal)
+  const handleOpenRecapModal = () => {
+    if (!selectedBlindInvoice || !selectedExpectedInvoice || !liveComparison) {
+      setErrorMsg("Expected invoice details are still loading. Please wait a moment.");
+      playErrorBeep();
+      return;
+    }
+    if (blindScannedItems.length === 0) {
+      setErrorMsg("Please scan at least one physical Mesh box barcode before validating.");
+      playErrorBeep();
+      return;
+    }
+    setErrorMsg("");
+    setRecapConfirmedChecked(false);
+    setRecapDiscrepancyNote("");
+    setIsBlindCameraOpen(false);
+    setIsRecapModalOpen(true);
+  };
+
+  // Operator Explicit Final Validation -> Atomically Posts ACTUALLY SCANNED Quantities to Stock 1 ONLY
+  const handleConfirmOperatorValidationAndPostStock1 = async () => {
+    if (!selectedBlindInvoice || !liveComparison || submittingBlindRef.current) return;
+
+    if (!recapConfirmedChecked) {
+      setErrorMsg("Please check the explicit verification confirmation checkbox before validating.");
+      playErrorBeep();
+      return;
+    }
+
+    const cleanNote = recapDiscrepancyNote.trim();
+    if (!liveComparison.isExactMatch && !cleanNote) {
+      setErrorMsg("Differences exist vs the Excel invoice. Please enter a brief discrepancy note before validating.");
+      playErrorBeep();
+      return;
+    }
+
+    submittingBlindRef.current = true;
+    setSubmittingBlind(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+
+    try {
+      const result = await validateOperatorAndPostStock1({
+        invoiceId: selectedBlindInvoice.id,
+        items: blindScannedItems,
+        actingUser: currentUser,
+        correctionHistory: scanCorrectionHistory,
+        discrepancyAcknowledged: !liveComparison.isExactMatch ? true : undefined,
+        discrepancyNote: cleanNote || undefined
+      });
+
+      try {
+        if (activeDraftStorageKey) {
+          localStorage.removeItem(`op_blind_verify_${activeDraftStorageKey}`);
+          localStorage.removeItem(`op_scan_corrections_${activeDraftStorageKey}`);
+        }
+        localStorage.removeItem(`op_blind_verify_${selectedBlindInvoice.id}`);
+        localStorage.removeItem(`op_scan_corrections_${selectedBlindInvoice.id}`);
+      } catch (e) {}
+
+      setIsRecapModalOpen(false);
+      playSuccessBeep();
+
+      const postedSummaryHtml = result.postedReferences
+        .map(
+          (r) =>
+            `<div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid #e2e8f0;">
+              <strong>${r.reference}</strong>
+              <span style="color:#059669;font-weight:bold;">+${r.addedQty.toLocaleString()} PCS (S1: ${r.stock1Before} &rarr; ${r.stock1After})</span>
+            </div>`
+        )
+        .join("");
+
+      await Swal.fire({
+        icon: "success",
+        title: "VERIFIED & POSTED TO STOCK 1",
+        html: `
+          <div style="text-align:left;font-size:12px;font-family:monospace;background:#f8fafc;padding:12px;border-radius:8px;border:1px solid #e2e8f0;line-height:1.6;">
+            <p><strong>Invoice:</strong> <span style="color:#2563eb;">${result.publicInvoice.invoiceNumber}</span></p>
+            <p><strong>Validated By:</strong> ${currentUser.fullName}</p>
+            <p><strong>Added to Stock 1 (Actual Scanned):</strong> <strong style="color:#059669;">+${result.approvedTotalQuantity.toLocaleString()} PCS</strong></p>
+            <p><strong>Stock 2 / Stock 3:</strong> Unchanged</p>
+            <p><strong>Stock Operations Logged:</strong> ${result.stockOperationIds.length}</p>
+            <div style="margin-top:8px;max-height:150px;overflow-y:auto;background:#fff;padding:8px;border-radius:6px;border:1px solid #e2e8f0;">
+              ${postedSummaryHtml}
+            </div>
+          </div>
+        `,
+        confirmButtonColor: "#059669"
+      });
+
+      setSelectedBlindInvoiceId(null);
+      setSelectedExpectedInvoice(null);
+      setBlindScannedItems([]);
+      setScanCorrectionHistory([]);
+      setPendingBlindRef(null);
+      setSuccessMsg(
+        `Invoice ${result.publicInvoice.invoiceNumber} validated & posted: +${result.approvedTotalQuantity.toLocaleString()} PCS (actual scanned) added to Stock 1.`
+      );
+    } catch (err: any) {
+      setIsRecapModalOpen(false);
+      const errMsg = err?.message || String(err);
+      setErrorMsg(`Validation / Stock 1 posting failed: ${errMsg}`);
+      playErrorBeep();
+      Swal.fire({
+        icon: "error",
+        title: errMsg.includes("PARTIAL_STOCK_POST_FAILURE")
+          ? "Partial Stock 1 Posting — Recovery Available"
+          : "Validation Blocked / Failed",
+        text: errMsg
+      });
+    } finally {
+      submittingBlindRef.current = false;
+      setSubmittingBlind(false);
+    }
+  };
+
+  // Safe Recovery for Partial Posting Failure (skips already-posted refs via create-only lock!)
+  const handleRecoverPartialPosting = async () => {
+    if (!selectedBlindInvoice) return;
+    setRecoveringPartial(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+    try {
+      const result = await recoverPartialMeshExcelStockPosting({
+        invoiceId: selectedBlindInvoice.id,
+        actingUser: currentUser
+      });
+      playSuccessBeep();
+      await Swal.fire({
+        icon: "success",
+        title: "PARTIAL POSTING RECOVERED",
+        html: `
+          <div style="text-align:left;font-size:12px;font-family:monospace;background:#f8fafc;padding:12px;border-radius:8px;border:1px solid #e2e8f0;line-height:1.6;">
+            <p><strong>Invoice:</strong> <span style="color:#2563eb;">${result.publicInvoice.invoiceNumber}</span></p>
+            <p><strong>Total Confirmed in Stock 1:</strong> <strong style="color:#059669;">+${result.approvedTotalQuantity.toLocaleString()} PCS</strong></p>
+            <p><strong>Status:</strong> <span style="color:#059669;font-weight:bold;">STOCK POSTED (COMPLETE)</span></p>
+          </div>
+          <p style="margin-top:8px;font-size:11px;color:#64748b;">Already-posted references were skipped safely via atomic locks; zero quantities were duplicated.</p>
+        `,
+        confirmButtonColor: "#059669"
+      });
+      setSelectedBlindInvoiceId(null);
+      setSelectedExpectedInvoice(null);
+      setSuccessMsg(
+        `Recovered partial posting for Invoice ${result.publicInvoice.invoiceNumber}. Stock 1 is now complete.`
+      );
+    } catch (err: any) {
+      setErrorMsg(`Recovery failed: ${err?.message || err}`);
+      playErrorBeep();
+    } finally {
+      setRecoveringPartial(false);
     }
   };
 
@@ -1182,7 +1969,9 @@ export default function OperatorWorkspace({
                   : opMode === "TRANSFER" 
                   ? "Transfer to Pegadas (Stock 1 → Stock 2)" 
                   : opMode === "RETURN"
-                  ? "Return to Stock 1"
+                  ? "Return to Stock 1 (S2 => S1)"
+                  : opMode === "RETURN_S3"
+                  ? "Return to Stock 1 (S3 => S1)"
                   : "Incompleta (Remove from Stock 1)"}
               </h3>
             </div>
@@ -1214,7 +2003,7 @@ export default function OperatorWorkspace({
         </div>
 
         {/* Operation Mode Selector Tabs */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2 bg-slate-100/80 p-1 rounded-xl border border-slate-200/60 font-mono">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 sm:gap-2 bg-slate-100/80 p-1 rounded-xl border border-slate-200/60 font-mono">
           <button
             type="button"
             onClick={() => {
@@ -1262,7 +2051,7 @@ export default function OperatorWorkspace({
               setAutoCorrectNotice("");
               setTimeout(() => referenceRef.current?.focus(), 50);
             }}
-            className={`py-2 px-1.5 text-[11px] font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer truncate ${
+            className={`py-2 px-1.5 text-[11px] font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer truncate ${
               opMode === "RETURN"
                 ? "bg-slate-900 text-white shadow-xs"
                 : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
@@ -1270,7 +2059,26 @@ export default function OperatorWorkspace({
             id="op-tab-return"
           >
             <span>↩️</span>
-            <span className="truncate">Return</span>
+            <span className="truncate">Return S2 =&gt; S1</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setOpMode("RETURN_S3");
+              setErrorMsg("");
+              setSuccessMsg("");
+              setAutoCorrectNotice("");
+              setTimeout(() => referenceRef.current?.focus(), 50);
+            }}
+            className={`py-2 px-1.5 text-[11px] font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer truncate ${
+              opMode === "RETURN_S3"
+                ? "bg-slate-900 text-white shadow-xs"
+                : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
+            }`}
+            id="op-tab-return-s3"
+          >
+            <span>↩️</span>
+            <span className="truncate">Return S3 =&gt; S1</span>
           </button>
           <button
             type="button"
@@ -1293,8 +2101,87 @@ export default function OperatorWorkspace({
           </button>
         </div>
 
+        {/* Pending Excel Mesh Invoices for Operator Double Verification */}
+        {opMode === "INTAKE" && pendingBlindExcelInvoices.length > 0 && (
+          <div
+            className="p-3.5 bg-indigo-50/90 border border-indigo-200 rounded-xl space-y-2.5 text-xs font-mono"
+            id="operator-pending-blind-excel-section"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-indigo-950 font-bold">
+                <FileSpreadsheet className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>
+                  Pending Mesh Excel Invoices ({pendingBlindExcelInvoices.length})
+                </span>
+              </div>
+              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200">
+                DOUBLE VERIFICATION
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {pendingBlindExcelInvoices.map((inv) => {
+                const isSelected = selectedBlindInvoice?.id === inv.id;
+                const badgeLabel =
+                  inv.status === "needs_review"
+                    ? "RECOVERY NEEDED"
+                    : inv.status === "recount_requested"
+                    ? `RECOUNT #${inv.recountCount || 1}`
+                    : inv.status === "operator_scanning"
+                    ? "SCANNING"
+                    : "PENDING";
+                const badgeStyle =
+                  inv.status === "needs_review"
+                    ? isSelected
+                      ? "bg-rose-400 text-slate-950"
+                      : "bg-rose-100 text-rose-800"
+                    : inv.status === "recount_requested"
+                    ? isSelected
+                      ? "bg-amber-400 text-slate-950"
+                      : "bg-orange-100 text-orange-800"
+                    : inv.status === "operator_scanning"
+                    ? isSelected
+                      ? "bg-sky-300 text-slate-950"
+                      : "bg-sky-100 text-sky-800"
+                    : isSelected
+                    ? "bg-indigo-500 text-white"
+                    : "bg-amber-100 text-amber-800";
+
+                return (
+                  <button
+                    key={inv.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedBlindInvoiceId(isSelected ? null : inv.id);
+                      setErrorMsg("");
+                      setSuccessMsg("");
+                      setTimeout(() => blindScannerRef.current?.focus(), 60);
+                    }}
+                    className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer flex flex-col gap-0.5 ${
+                      isSelected
+                        ? "bg-indigo-700 text-white border-indigo-800 shadow-sm"
+                        : "bg-white hover:bg-indigo-100/70 text-slate-900 border-indigo-200"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-bold text-xs">
+                      <span>{inv.invoiceNumber}</span>
+                      <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${badgeStyle}`}>
+                        {badgeLabel}
+                      </span>
+                    </div>
+                    <div className={`text-[10px] ${isSelected ? "text-indigo-100" : "text-slate-500"}`}>
+                      {inv.supplier} &bull; {inv.invoiceDate}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+
+
         {/* Other Unvalidated Truck Invoices Quick Selector */}
-        {opMode === "INTAKE" && otherPendingTruckInvoices.length > 0 && (
+        {opMode === "INTAKE" && !selectedBlindInvoice && otherPendingTruckInvoices.length > 0 && (
           <div className="p-2.5 bg-amber-50/90 border border-amber-200/90 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
             <div className="flex items-center gap-1.5 text-amber-900 font-bold">
               <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
@@ -1358,9 +2245,469 @@ export default function OperatorWorkspace({
           </div>
         )}
 
+        {opMode === "INTAKE" && selectedBlindInvoice ? (
+          selectedBlindInvoice.status === "needs_review" ? (
+            /* SAFE PARTIAL POSTING RECOVERY PANEL */
+            <div className="p-5 bg-rose-50 border-2 border-rose-300 rounded-2xl space-y-4 font-mono" id="op-partial-recovery-panel">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div className="space-y-1 text-xs text-rose-950">
+                  <div className="font-bold uppercase text-rose-800">
+                    Partial Stock 1 Posting Interrupted — Safe Recovery Required
+                  </div>
+                  <p className="font-sans text-rose-900">
+                    {selectedBlindInvoice.stockPostingError ||
+                      "Stock 1 posting stopped partway through. Already-posted references are protected by atomic locks and will NOT be duplicated."}
+                  </p>
+                  {selectedBlindInvoice.postedReferenceCodes && selectedBlindInvoice.postedReferenceCodes.length > 0 && (
+                    <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-lg">
+                      <strong>Already Posted to Stock 1:</strong>{" "}
+                      {selectedBlindInvoice.postedReferenceCodes.join(", ")}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={recoveringPartial}
+                onClick={handleRecoverPartialPosting}
+                id="op-recover-partial-stock1-btn"
+                className="w-full py-3 px-5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {recoveringPartial ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>RECOVERING REMAINING STOCK 1 POSTING...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>RECOVER REMAINING STOCK 1 POSTING (NO DUPLICATES)</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ) : (
+          <div className="space-y-4" id="op-double-verification-workspace">
+            {/* LIVE EXPECTED VS SCANNED COMPARISON TABLE (READ-ONLY EXCEL LINES) */}
+            <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white shadow-2xs" id="op-expected-vs-scanned-panel">
+              <div className="px-4 py-2.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                <span className="font-bold">Expected Mesh Invoice vs Physical Scan</span>
+                {liveComparison && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      liveComparison.isExactMatch
+                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                        : "bg-amber-500/20 text-amber-200 border border-amber-400/40"
+                    }`}
+                  >
+                    {liveComparison.isExactMatch ? "EXACT MATCH" : `DIFF: ${liveComparison.overallDiscrepancy > 0 ? "+" : ""}${liveComparison.overallDiscrepancy} PCS`}
+                  </span>
+                )}
+              </div>
+
+              {loadingExpectedInvoice ? (
+                <div className="p-6 text-center text-xs font-mono text-slate-500 flex items-center justify-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-indigo-600" />
+                  <span>Loading expected Mesh references...</span>
+                </div>
+              ) : expectedLoadError ? (
+                <div className="p-4 bg-rose-50 text-rose-800 text-xs font-mono">
+                  {expectedLoadError}
+                </div>
+              ) : liveComparison ? (
+                <>
+                  {/* Live Totals Strip */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 bg-slate-50 border-b border-slate-200 font-mono text-xs">
+                    <div className="bg-white p-2 rounded-lg border border-slate-200">
+                      <div className="text-[9px] uppercase text-slate-500 font-bold">Total Expected</div>
+                      <div className="text-sm font-extrabold text-slate-900">
+                        {liveComparison.totalExpectedQty.toLocaleString()} PCS
+                      </div>
+                    </div>
+                    <div className="bg-white p-2 rounded-lg border border-indigo-200">
+                      <div className="text-[9px] uppercase text-indigo-600 font-bold">Total Scanned</div>
+                      <div className="text-sm font-extrabold text-indigo-800">
+                        {liveComparison.totalVerifiedQty.toLocaleString()} PCS
+                      </div>
+                    </div>
+                    <div className="bg-white p-2 rounded-lg border border-slate-200">
+                      <div className="text-[9px] uppercase text-slate-500 font-bold">Remaining</div>
+                      <div className="text-sm font-extrabold text-amber-700">
+                        {liveComparison.totalRemainingQty.toLocaleString()} PCS
+                      </div>
+                    </div>
+                    <div className="bg-white p-2 rounded-lg border border-slate-200">
+                      <div className="text-[9px] uppercase text-slate-500 font-bold">Difference</div>
+                      <div
+                        className={`text-sm font-extrabold ${
+                          liveComparison.overallDiscrepancy === 0
+                            ? "text-emerald-700"
+                            : "text-rose-700"
+                        }`}
+                      >
+                        {liveComparison.overallDiscrepancy > 0 ? "+" : ""}
+                        {liveComparison.overallDiscrepancy.toLocaleString()} PCS
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Per-Reference Live Table */}
+                  <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                    <table className="w-full text-left text-xs font-mono">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-500 uppercase sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3">Reference</th>
+                          <th className="py-2 px-2 text-right">Expected</th>
+                          <th className="py-2 px-2 text-right">Scanned</th>
+                          <th className="py-2 px-2 text-right">Rem.</th>
+                          <th className="py-2 px-2 text-right">Diff</th>
+                          <th className="py-2 px-3 text-center">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {liveComparison.rows.map((row) => (
+                          <tr
+                            key={row.reference}
+                            className={
+                              row.status === "match"
+                                ? "bg-emerald-50/40"
+                                : row.status === "unexpected"
+                                ? "bg-purple-50/50"
+                                : row.status === "excess"
+                                ? "bg-orange-50/40"
+                                : row.status === "insufficient"
+                                ? "bg-amber-50/40"
+                                : "bg-white"
+                            }
+                          >
+                            <td className="py-2 px-3">
+                              <div className="font-bold text-slate-900">{row.reference}</div>
+                              {row.description && (
+                                <div className="text-[10px] text-slate-500 font-sans truncate max-w-[180px]" title={row.description}>
+                                  {row.description}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 px-2 text-right font-bold text-slate-800">
+                              {row.expectedQty.toLocaleString()}
+                            </td>
+                            <td className="py-2 px-2 text-right font-bold text-indigo-700">
+                              {row.verifiedQty.toLocaleString()}
+                            </td>
+                            <td className="py-2 px-2 text-right text-slate-600">
+                              {row.remainingQty.toLocaleString()}
+                            </td>
+                            <td
+                              className={`py-2 px-2 text-right font-extrabold ${
+                                row.difference === 0 ? "text-emerald-700" : "text-rose-700"
+                              }`}
+                            >
+                              {row.difference > 0 ? "+" : ""}
+                              {row.difference.toLocaleString()}
+                            </td>
+                            <td className="py-2 px-3 text-center">
+                              {row.status === "match" ? (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold">
+                                  MATCH
+                                </span>
+                              ) : row.status === "missing" ? (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9px] font-bold">
+                                  NOT SCANNED
+                                </span>
+                              ) : row.status === "insufficient" ? (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[9px] font-bold">
+                                  INSUFFICIENT
+                                </span>
+                              ) : row.status === "excess" ? (
+                                <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-900 text-[9px] font-bold">
+                                  EXCESS
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[9px] font-bold">
+                                  UNEXPECTED
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              ) : null}
+            </div>
+
+            {/* DEDICATED PHYSICAL BARCODE CAPTURE PANEL (2-Step Auto-Focus: Reference -> Quantity) */}
+            <div
+              className="p-5 bg-slate-50 border-2 border-indigo-200 rounded-2xl space-y-4"
+              id="op-blind-scan-only-panel"
+              onClick={(e) => {
+                const target = e.target as HTMLElement;
+                if (target.closest("button") || target.closest("input")) return;
+                if (pendingBlindRef) {
+                  blindQtyInputRef.current?.focus();
+                } else {
+                  blindScannerRef.current?.focus();
+                }
+              }}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2.5 bg-indigo-600 text-white rounded-xl shadow-xs">
+                    <Barcode className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-900 font-mono">
+                      Physical Barcode Scanner
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {pendingBlindRef && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingBlindRef(null);
+                        blindKeystrokeBufferRef.current = [];
+                        setErrorMsg("");
+                        setTimeout(() => blindScannerRef.current?.focus(), 20);
+                      }}
+                      className="px-3 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-xl text-xs font-bold font-mono cursor-pointer shrink-0"
+                    >
+                      Reset Ref
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsBlindCameraOpen((v) => !v)}
+                    id="op-blind-camera-toggle-btn"
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold font-mono flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
+                      isBlindCameraOpen
+                        ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-700"
+                        : "bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-200"
+                    }`}
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>{isBlindCameraOpen ? "Stop Camera" : "Camera Scanner"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 2-Field Hands-Free Auto-Focus Scanner Bar: Reference -> Quantity */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* INPUT 1: REFERENCE BARCODE */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="op-blind-scan-only-input"
+                      className="text-[11px] font-bold uppercase tracking-wider font-mono text-slate-700 flex items-center gap-1.5"
+                    >
+                      <span
+                        className={`inline-flex items-center justify-center w-4 h-4 rounded-full text-[10px] font-extrabold ${
+                          pendingBlindRef
+                            ? "bg-emerald-600 text-white"
+                            : "bg-indigo-600 text-white"
+                        }`}
+                      >
+                        1
+                      </span>
+                      <span>Reference Barcode</span>
+                    </label>
+                    <span
+                      className={`text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded ${
+                        pendingBlindRef
+                          ? "bg-emerald-100 text-emerald-800"
+                          : blindScannerFocused
+                          ? "bg-indigo-100 text-indigo-800"
+                          : "bg-slate-200 text-slate-600"
+                      }`}
+                    >
+                      {pendingBlindRef ? "SCANNED ✓" : blindScannerFocused ? "SCAN REF NOW" : "CLICK TO SCAN"}
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <Barcode
+                      className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${
+                        pendingBlindRef ? "text-emerald-600" : "text-indigo-500"
+                      }`}
+                    />
+                    <input
+                      ref={blindScannerRef}
+                      type="text"
+                      value={pendingBlindRef ? pendingBlindRef.code : ""}
+                      onChange={() => {}}
+                      onKeyDown={handleBlindScannerKeyDown}
+                      onPaste={(e) => {
+                        e.preventDefault();
+                        setErrorMsg("Clipboard paste is disabled. Please use the physical barcode scanner.");
+                        playErrorBeep();
+                      }}
+                      onDrop={(e) => e.preventDefault()}
+                      onFocus={() => {
+                        setBlindScannerFocused(true);
+                        blindKeystrokeBufferRef.current = [];
+                      }}
+                      onBlur={() => setBlindScannerFocused(false)}
+                      placeholder="Scan Reference barcode..."
+                      id="op-blind-scan-only-input"
+                      autoComplete="off"
+                      inputMode="none"
+                      className={`w-full pl-10 pr-9 py-3.5 rounded-xl text-sm font-mono font-extrabold tracking-wide transition-all focus:outline-none cursor-text ${
+                        pendingBlindRef
+                          ? "bg-emerald-50 border-2 border-emerald-500 text-emerald-950"
+                          : blindScannerFocused
+                          ? "bg-white border-2 border-indigo-600 ring-4 ring-indigo-500/15 text-slate-900"
+                          : "bg-white border-2 border-dashed border-indigo-300 text-slate-700"
+                      }`}
+                    />
+                    {pendingBlindRef && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingBlindRef(null);
+                          blindKeystrokeBufferRef.current = [];
+                          setErrorMsg("");
+                          setTimeout(() => blindScannerRef.current?.focus(), 20);
+                        }}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-emerald-700 hover:text-rose-600 hover:bg-white rounded-md cursor-pointer"
+                        title="Clear scanned reference"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                  {pendingBlindRef && (
+                    <div className="text-[11px] font-sans text-emerald-800 truncate px-1">
+                      {pendingBlindRef.description}
+                    </div>
+                  )}
+                </div>
+
+                {/* INPUT 2: QUANTITY BARCODE (Auto-focused immediately after Reference scan) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="op-blind-qty-input"
+                      className="text-[11px] font-bold uppercase tracking-wider font-mono text-slate-700 flex items-center gap-1.5"
+                    >
+                      <span
+                        className={`inline-flex items-center justify-center w-4 h-4 rounded-full text-[10px] font-extrabold ${
+                          pendingBlindRef
+                            ? "bg-blue-600 text-white"
+                            : "bg-slate-300 text-slate-600"
+                        }`}
+                      >
+                        2
+                      </span>
+                      <span>Quantity Barcode</span>
+                    </label>
+                    <span
+                      className={`text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded ${
+                        pendingBlindRef && blindQtyFocused
+                          ? "bg-blue-600 text-white animate-pulse"
+                          : pendingBlindRef
+                          ? "bg-blue-100 text-blue-800"
+                          : "bg-slate-200 text-slate-500"
+                      }`}
+                    >
+                      {pendingBlindRef
+                        ? blindQtyFocused
+                          ? "SCAN QTY NOW"
+                          : "READY FOR QTY"
+                        : "AUTO-NEXT"}
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <Scan
+                      className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${
+                        pendingBlindRef ? "text-blue-600" : "text-slate-400"
+                      }`}
+                    />
+                    <input
+                      ref={blindQtyInputRef}
+                      type="text"
+                      value=""
+                      onChange={() => {}}
+                      onKeyDown={handleBlindScannerKeyDown}
+                      onPaste={(e) => {
+                        e.preventDefault();
+                        setErrorMsg("Clipboard paste is disabled. Please use the physical barcode scanner.");
+                        playErrorBeep();
+                      }}
+                      onDrop={(e) => e.preventDefault()}
+                      onFocus={() => {
+                        setBlindQtyFocused(true);
+                        blindKeystrokeBufferRef.current = [];
+                      }}
+                      onBlur={() => setBlindQtyFocused(false)}
+                      placeholder={
+                        pendingBlindRef
+                          ? `Scan Quantity barcode for ${pendingBlindRef.code}...`
+                          : "Waiting for Reference scan..."
+                      }
+                      id="op-blind-qty-input"
+                      autoComplete="off"
+                      inputMode="none"
+                      className={`w-full pl-10 pr-4 py-3.5 rounded-xl text-sm font-mono font-extrabold tracking-wide transition-all focus:outline-none cursor-text ${
+                        pendingBlindRef && blindQtyFocused
+                          ? "bg-blue-50/40 border-2 border-blue-600 ring-4 ring-blue-500/20 text-slate-900"
+                          : pendingBlindRef
+                          ? "bg-white border-2 border-blue-400 text-slate-900"
+                          : "bg-slate-100/80 border-2 border-dashed border-slate-300 text-slate-500"
+                      }`}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Optional Camera Barcode Scanner Viewport */}
+              {isBlindCameraOpen && (
+                <div className="p-3 bg-slate-900 rounded-xl border border-slate-700 space-y-2">
+                  <div className="text-[11px] font-mono text-slate-300 flex items-center justify-between">
+                    <span>Camera Barcode Scanner Active</span>
+                    <span className="text-emerald-400">Point at box label</span>
+                  </div>
+                  <div id="op-blind-camera-reader" className="w-full max-w-md mx-auto overflow-hidden rounded-lg" />
+                </div>
+              )}
+
+              {blindCameraError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-800 font-mono">
+                  {blindCameraError}
+                </div>
+              )}
+
+              {/* Recent Flagged / Blocked Scans */}
+              {flaggedScanNotices.length > 0 && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-1 text-[11px] font-mono text-rose-900">
+                  <div className="flex items-center justify-between font-bold text-rose-800 uppercase text-[10px]">
+                    <span>Blocked / Flagged Scans ({flaggedScanNotices.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setFlaggedScanNotices([])}
+                      className="text-rose-600 hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  {flaggedScanNotices.map((flg) => (
+                    <div key={flg.id} className="text-[10px]">
+                      <strong>[{flg.raw}]</strong> {flg.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+          )
+        ) : (
         <form onSubmit={handleFormSubmit} className="space-y-5">
           
-          {/* INVOICE NUMBER: Required for INTAKE, Optional for INCOMPLETA */}
+          {/* INVOICE NUMBER: Required for Legacy INTAKE, Optional for INCOMPLETA */}
           {(opMode === "INTAKE" || opMode === "INCOMPLETA") && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -1380,20 +2727,61 @@ export default function OperatorWorkspace({
                 )}
               </div>
               <div className="relative">
-                <FileText className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <FileText className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${
+                  opMode === "INTAKE" && duplicateInvoiceConflict.isDuplicate ? "text-rose-500" : "text-slate-400"
+                }`} />
                 <input
                   ref={invoiceRef}
                   type="text"
                   required={opMode === "INTAKE"}
                   placeholder={opMode === "INCOMPLETA" ? "Invoice number (optional)..." : "Invoice number..."}
                   value={invoiceNumber}
-                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  onChange={(e) => {
+                    setInvoiceNumber(e.target.value);
+                    setErrorMsg("");
+                  }}
                   onKeyDown={handleInvoiceKeyDown}
-                  className="w-full pl-10 pr-4 py-2.5 bg-slate-50 focus:bg-white border border-slate-200 focus:border-blue-600 focus:ring-2 focus:ring-blue-500/10 rounded-xl text-xs font-mono uppercase focus:outline-none transition-all text-slate-900 font-bold"
+                  className={`w-full pl-10 pr-4 py-2.5 rounded-xl text-xs font-mono uppercase focus:outline-none transition-all font-bold ${
+                    opMode === "INTAKE" && duplicateInvoiceConflict.isDuplicate
+                      ? "bg-rose-50 border-2 border-rose-400 text-rose-900 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20"
+                      : "bg-slate-50 focus:bg-white border border-slate-200 focus:border-blue-600 focus:ring-2 focus:ring-blue-500/10 text-slate-900"
+                  }`}
                   id="op-invoice-field"
                   autoComplete="off"
                 />
               </div>
+
+              {/* DUPLICATE INVOICE BLOCK BANNER */}
+              {opMode === "INTAKE" && duplicateInvoiceConflict.isDuplicate && (
+                <div
+                  id="op-duplicate-invoice-warning"
+                  className="p-3 bg-rose-50 border border-rose-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                >
+                  <div className="flex items-start gap-2 text-rose-800">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-extrabold uppercase tracking-wider text-[11px] text-rose-700 font-mono">
+                        Duplicate Invoice Blocked
+                      </div>
+                      <p className="text-[11px] text-rose-800 mt-0.5 leading-snug">
+                        {duplicateInvoiceConflict.reason}
+                      </p>
+                    </div>
+                  </div>
+                  {duplicateInvoiceConflict.isPendingExcelVerification && duplicateInvoiceConflict.existingId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedBlindInvoiceId(duplicateInvoiceConflict.existingId || null);
+                        setErrorMsg("");
+                      }}
+                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 cursor-pointer transition-colors"
+                    >
+                      Open Pending Verification
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* OPERATOR VALIDATE TRUCK INVOICE BUTTON */}
               {opMode === "INTAKE" && activePendingInvoice && activePendingInvoice.items.length > 0 && (
@@ -1434,7 +2822,7 @@ export default function OperatorWorkspace({
             </div>
           )}
 
-          {/* 2. CHOOSE DESTINATION STOCK (INTAKE MODE ONLY) */}
+          {/* 2. CHOOSE DESTINATION STOCK (LEGACY INTAKE MODE ONLY) */}
           {opMode === "INTAKE" && (
             <div className="space-y-1.5">
               <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider font-mono">
@@ -1548,6 +2936,16 @@ export default function OperatorWorkspace({
                   <span className="px-2 py-0.5 bg-slate-200/80 rounded-md text-[9px] font-bold uppercase tracking-wider text-slate-800">
                     S1: {matchedReference.stock1 || 0} pcs
                   </span>
+                  {opMode === "RETURN" && (
+                    <span className="px-2 py-0.5 bg-amber-100 border border-amber-300 rounded-md text-[9px] font-bold uppercase tracking-wider text-amber-900">
+                      S2: {matchedReference.stock2 || 0} pcs
+                    </span>
+                  )}
+                  {opMode === "RETURN_S3" && (
+                    <span className="px-2 py-0.5 bg-indigo-100 border border-indigo-300 rounded-md text-[9px] font-bold uppercase tracking-wider text-indigo-900">
+                      S3: {matchedReference.stock3 || 0} pcs
+                    </span>
+                  )}
                   <span className="px-2 py-0.5 bg-emerald-200/60 rounded-md text-[9px] font-bold uppercase tracking-wider text-emerald-900">
                     {matchedReference.materialType}
                   </span>
@@ -1622,6 +3020,26 @@ export default function OperatorWorkspace({
                 autoComplete="off"
               />
             </div>
+          ) : opMode === "RETURN_S3" ? (
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
+                <span>Quantity (PCS)</span>
+                <span className="text-[10px] text-indigo-600 font-semibold font-mono">Stock 3 ➔ Stock 1</span>
+              </label>
+              <input
+                ref={quantityRef}
+                type="number"
+                required
+                min="1"
+                placeholder="Quantity..."
+                value={quantity}
+                onChange={handleQuantityChange}
+                onKeyDown={handleQuantityKeyDown}
+                className="w-full px-4 py-2.5 bg-indigo-50/40 focus:bg-white border border-indigo-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/10 rounded-xl text-xs font-mono font-bold text-slate-900 focus:outline-none transition-all"
+                id="op-quantity-field"
+                autoComplete="off"
+              />
+            </div>
           ) : opMode === "INCOMPLETA" ? (
             <div className="space-y-1.5">
               <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
@@ -1685,12 +3103,14 @@ export default function OperatorWorkspace({
             </button>
             <button
               type="submit"
-              disabled={submitting}
-              className={`flex-1 py-2.5 px-6 font-bold text-xs uppercase tracking-wider rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 text-white ${
+              disabled={submitting || (opMode === "INTAKE" && duplicateInvoiceConflict.isDuplicate)}
+              className={`flex-1 py-2.5 px-6 font-bold text-xs uppercase tracking-wider rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-white ${
                 opMode === "TRANSFER"
                   ? "bg-blue-600 hover:bg-blue-700"
                   : opMode === "RETURN"
                   ? "bg-amber-600 hover:bg-amber-700"
+                  : opMode === "RETURN_S3"
+                  ? "bg-indigo-600 hover:bg-indigo-700"
                   : opMode === "INCOMPLETA"
                   ? "bg-rose-600 hover:bg-rose-700"
                   : "bg-blue-600 hover:bg-blue-700"
@@ -1710,13 +3130,16 @@ export default function OperatorWorkspace({
                     : opMode === "TRANSFER" 
                     ? "ADD TO BATCH" 
                     : opMode === "RETURN" 
-                    ? "CONFIRM RETURN" 
+                    ? "CONFIRM RETURN (S2 => S1)" 
+                    : opMode === "RETURN_S3"
+                    ? "CONFIRM RETURN (S3 => S1)"
                     : "CONFIRM"}
                 </>
               )}
             </button>
           </div>
         </form>
+        )}
 
         {/* ---------------------------------------------------- */}
         {/* SCANNED RECORDS SECTION FOR PEGADAS (TRANSFER S1 -> S2, NO INVOICE) */}
@@ -1933,9 +3356,129 @@ export default function OperatorWorkspace({
         )}
 
         {/* ---------------------------------------------------- */}
+        {/* DOUBLE VERIFICATION SCANNED BOXES & FINAL VALIDATION (EXCEL MESH INCOMING) */}
+        {/* ---------------------------------------------------- */}
+        {opMode === "INTAKE" && selectedBlindInvoice && selectedBlindInvoice.status !== "needs_review" && (
+          <div className="pt-6 border-t border-indigo-200/80 space-y-4" id="operator-blind-verification-records">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-indigo-50/80 p-3.5 rounded-xl border border-indigo-200">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-indigo-600 text-white rounded-lg shrink-0">
+                  <BoxIcon className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-xs font-bold text-indigo-950 uppercase tracking-wider">
+                      SCANNED BOXES:
+                    </h4>
+                    <span className="font-mono font-bold text-indigo-800 bg-white px-2 py-0.5 rounded border border-indigo-200 text-xs">
+                      {selectedBlindInvoice.invoiceNumber}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-indigo-700 font-mono mt-0.5">
+                    {blindScannedItems.length > 0
+                      ? `${blindScannedItems.length} Scan(s) • ${blindTotalQuantity.toLocaleString()} PCS`
+                      : "0 Scanned Boxes"}
+                    {scanCorrectionHistory.length > 0 && ` • ${scanCorrectionHistory.length} removed (logged)`}
+                  </p>
+                </div>
+              </div>
+
+              {blindScannedItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleOpenRecapModal}
+                  disabled={submittingBlind || !liveComparison}
+                  id="op-submit-blind-verification-header-btn"
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs uppercase tracking-wider rounded-lg shadow-xs transition-all cursor-pointer flex items-center gap-1.5 shrink-0 disabled:opacity-50 font-mono"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>REVIEW &amp; VALIDATE ({blindTotalQuantity.toLocaleString()} PCS)</span>
+                </button>
+              )}
+            </div>
+
+            {blindScannedItems.length > 0 ? (
+              <div className="divide-y divide-slate-100 text-xs font-mono max-h-72 overflow-y-auto bg-white rounded-xl border border-slate-200 p-2 shadow-2xs">
+                {blindScannedItems.map((item, idx) => {
+                  const isUnexpected =
+                    expectedRefCodes.length > 0 && !expectedRefCodes.includes(item.reference.toUpperCase());
+                  return (
+                    <div
+                      key={item.id}
+                      className={`py-2.5 px-3 hover:bg-slate-50 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                        isUnexpected ? "bg-purple-50/40" : ""
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <span className="w-6 h-6 rounded-md bg-indigo-50 text-[10px] flex items-center justify-center text-indigo-700 font-bold shrink-0">
+                          #{idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900">{item.reference}</span>
+                            {isUnexpected && (
+                              <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[9px] font-bold">
+                                UNEXPECTED
+                              </span>
+                            )}
+                            <span className="text-[10px] text-slate-500 font-sans truncate">
+                              ({item.description || "Mesh"})
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-slate-400 block">
+                            Scanned: {item.scannedAt ? formatSystemTime(item.scannedAt) : "Just now"}
+                            {item.boxSerial ? ` • SN: ${item.boxSerial}` : ""}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-bold text-indigo-700 bg-indigo-50 px-3 py-1 rounded-md border border-indigo-200 text-xs">
+                          {item.quantity} PCS
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveBlindItem(item)}
+                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg border border-slate-200/60 cursor-pointer"
+                          title="Controlled removal (requires reason for audit log)"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-6 bg-indigo-50/40 rounded-xl border border-dashed border-indigo-200 text-center space-y-1">
+                <BoxIcon className="w-8 h-8 text-indigo-300 mx-auto" />
+                <p className="text-xs font-semibold text-indigo-900">
+                  Scan physical Mesh box barcodes for Invoice {selectedBlindInvoice.invoiceNumber}
+                </p>
+              </div>
+            )}
+
+            {blindScannedItems.length > 0 && (
+              <button
+                type="button"
+                onClick={handleOpenRecapModal}
+                disabled={submittingBlind || !liveComparison}
+                id="op-submit-blind-verification-btn"
+                className="w-full py-3 px-6 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs uppercase tracking-wider rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 font-mono"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>
+                  REVIEW &amp; VALIDATE TO STOCK 1 (+{blindTotalQuantity.toLocaleString()} PCS SCANNED)
+                </span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* ---------------------------------------------------- */}
         {/* SCANNED RECORDS SECTION FOR INTAKE (INVOICE-AFFILIATED) */}
         {/* ---------------------------------------------------- */}
-        {opMode === "INTAKE" && (
+        {opMode === "INTAKE" && !selectedBlindInvoice && (
           <div className="pt-6 border-t border-slate-200/80 space-y-4" id="operator-scanned-records-section">
             
             {/* Header with Invoice Number Affiliation & Summary */}
@@ -2245,6 +3788,195 @@ export default function OperatorWorkspace({
         )}
 
       </div>
+
+      {/* Final Review & Explicit Validation Recap Modal */}
+      {isRecapModalOpen && selectedBlindInvoice && liveComparison && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+          id="op-double-verification-recap-modal"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
+              <div>
+                <h3 className="text-sm sm:text-base font-bold font-mono">
+                  Final Verification Recap &mdash; {selectedBlindInvoice.invoiceNumber}
+                </h3>
+                <p className="text-[11px] font-mono text-slate-300">
+                  {selectedBlindInvoice.supplier} &bull; Date: {selectedBlindInvoice.invoiceDate} &bull; Operator: {currentUser.fullName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={submittingBlind}
+                onClick={() => setIsRecapModalOpen(false)}
+                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-4">
+              {/* Totals Recap */}
+              <div className="grid grid-cols-3 gap-2.5 font-mono text-xs">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <div className="text-[10px] font-bold text-slate-500 uppercase">Excel Expected</div>
+                  <div className="text-lg font-extrabold text-slate-900 mt-0.5">
+                    {liveComparison.totalExpectedQty.toLocaleString()} PCS
+                  </div>
+                </div>
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl">
+                  <div className="text-[10px] font-bold text-emerald-700 uppercase">Actual Scanned &rarr; S1</div>
+                  <div className="text-lg font-extrabold text-emerald-800 mt-0.5">
+                    +{liveComparison.totalVerifiedQty.toLocaleString()} PCS
+                  </div>
+                </div>
+                <div
+                  className={`p-3 border rounded-xl ${
+                    liveComparison.isExactMatch
+                      ? "bg-emerald-50 border-emerald-200"
+                      : "bg-rose-50 border-rose-300"
+                  }`}
+                >
+                  <div className="text-[10px] font-bold text-slate-600 uppercase">Difference</div>
+                  <div
+                    className={`text-lg font-extrabold mt-0.5 ${
+                      liveComparison.overallDiscrepancy === 0 ? "text-emerald-700" : "text-rose-700"
+                    }`}
+                  >
+                    {liveComparison.overallDiscrepancy > 0 ? "+" : ""}
+                    {liveComparison.overallDiscrepancy.toLocaleString()} PCS
+                  </div>
+                </div>
+              </div>
+
+              {/* Recap Comparison Table */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-500 uppercase">
+                    <tr>
+                      <th className="py-2 px-3">Reference</th>
+                      <th className="py-2 px-2 text-right">Expected</th>
+                      <th className="py-2 px-2 text-right">Scanned</th>
+                      <th className="py-2 px-2 text-right">Diff</th>
+                      <th className="py-2 px-2 text-center">Status</th>
+                      <th className="py-2 px-3 text-right bg-emerald-50/70">Add to S1</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {liveComparison.rows.map((row) => (
+                      <tr
+                        key={row.reference}
+                        className={row.status === "match" ? "bg-emerald-50/20" : "bg-amber-50/40"}
+                      >
+                        <td className="py-2 px-3 font-bold text-slate-900">{row.reference}</td>
+                        <td className="py-2 px-2 text-right">{row.expectedQty.toLocaleString()}</td>
+                        <td className="py-2 px-2 text-right font-bold text-indigo-700">
+                          {row.verifiedQty.toLocaleString()}
+                        </td>
+                        <td
+                          className={`py-2 px-2 text-right font-bold ${
+                            row.difference === 0 ? "text-emerald-700" : "text-rose-700"
+                          }`}
+                        >
+                          {row.difference > 0 ? "+" : ""}
+                          {row.difference.toLocaleString()}
+                        </td>
+                        <td className="py-2 px-2 text-center text-[10px] font-bold uppercase">
+                          {row.status === "missing" ? "NOT SCANNED" : row.status}
+                        </td>
+                        <td className="py-2 px-3 text-right font-extrabold text-emerald-700 bg-emerald-50/40">
+                          +{row.verifiedQty.toLocaleString()} PCS
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Stock 1 Actual Scanned Guarantee Notice */}
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-950">
+                <strong>Stock 1 Posting Rule:</strong> Only the{" "}
+                <strong>ACTUALLY SCANNED</strong> quantities (<strong>+{liveComparison.totalVerifiedQty.toLocaleString()} PCS</strong>)
+                will be added to <strong>Stock 1</strong>. Stock 2 and Stock 3 will not be modified.
+              </div>
+
+              {/* Discrepancy Warning + Mandatory Note */}
+              {!liveComparison.isExactMatch && (
+                <div className="p-3.5 bg-amber-50 border-2 border-amber-300 rounded-xl space-y-2.5 text-xs">
+                  <div className="flex items-center gap-2 font-mono font-bold text-amber-900 uppercase">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Discrepancies Detected — Explicit Acknowledgment Required</span>
+                  </div>
+                  <textarea
+                    value={recapDiscrepancyNote}
+                    onChange={(e) => setRecapDiscrepancyNote(e.target.value)}
+                    rows={2}
+                    placeholder="Explain the difference vs Excel invoice (mandatory, e.g., Supplier delivered 1 box short / Extra box received)..."
+                    className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                    id="op-recap-discrepancy-note"
+                  />
+                </div>
+              )}
+
+              {scanCorrectionHistory.length > 0 && (
+                <div className="text-[11px] font-mono text-slate-600 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
+                  Correction Audit: <strong>{scanCorrectionHistory.length}</strong> removed scan(s) will be preserved in audit history.
+                </div>
+              )}
+
+              {/* Explicit Confirmation Checkbox */}
+              <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={recapConfirmedChecked}
+                  onChange={(e) => setRecapConfirmedChecked(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-400 text-emerald-600 focus:ring-emerald-500"
+                  id="op-recap-confirm-checkbox"
+                />
+                <span>
+                  {liveComparison.isExactMatch
+                    ? `I confirm physical barcode scanning is complete and authorize adding +${liveComparison.totalVerifiedQty.toLocaleString()} PCS to Stock 1.`
+                    : `I have reviewed all differences between the Excel invoice and physical scan, and confirm adding the ACTUALLY SCANNED quantity (+${liveComparison.totalVerifiedQty.toLocaleString()} PCS) to Stock 1.`}
+                </span>
+              </label>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2.5 shrink-0">
+              <button
+                type="button"
+                disabled={submittingBlind}
+                onClick={() => setIsRecapModalOpen(false)}
+                className="px-4 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-lg text-xs font-bold font-mono cursor-pointer disabled:opacity-50"
+              >
+                Back to Scanning
+              </button>
+              <button
+                type="button"
+                disabled={
+                  submittingBlind ||
+                  !recapConfirmedChecked ||
+                  (!liveComparison.isExactMatch && !recapDiscrepancyNote.trim())
+                }
+                onClick={handleConfirmOperatorValidationAndPostStock1}
+                id="op-recap-final-validate-btn"
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold font-mono flex items-center gap-2 shadow-xs cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {submittingBlind ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>POSTING TO STOCK 1...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>VALIDATE &amp; ADD +{liveComparison.totalVerifiedQty.toLocaleString()} PCS TO STOCK 1</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Incoming Receipt (Stock IN) Modal */}
       <IncomingReceiptModal

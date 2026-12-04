@@ -224,11 +224,13 @@ export default function RecordsWorkspace({
       return "pegadas";
     }
 
-    // 4. Stock Returns (Stock 2 -> Stock 1)
+    // 4. Stock Returns (Stock 2 -> Stock 1 or Stock 3 -> Stock 1)
     if (
       type.includes("RETURN") ||
       type.includes("S2->S1") ||
+      type.includes("S3->S1") ||
       stock.includes("STOCK 2 -> STOCK 1") ||
+      stock.includes("STOCK 3 -> STOCK 1") ||
       notes.includes("RETURN")
     ) {
       return "return";

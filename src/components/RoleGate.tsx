@@ -12,9 +12,10 @@ import { DEFAULT_USERS } from "../seeder";
 
 interface RoleGateProps {
   onLogin: (user: User) => void;
+  authNotice?: string | null;
 }
 
-export default function RoleGate({ onLogin }: RoleGateProps) {
+export default function RoleGate({ onLogin, authNotice }: RoleGateProps) {
   // Pre-seed with DEFAULT_USERS immediately so UI renders with zero lag
   const [users, setUsers] = useState<User[]>(() => {
     return DEFAULT_USERS.map((u) => ({
@@ -215,6 +216,12 @@ export default function RoleGate({ onLogin }: RoleGateProps) {
           <h1 className="text-2xl sm:text-3xl font-black text-white font-display tracking-tight">
             User Authentication
           </h1>
+          {authNotice && (
+            <div className="mt-3 px-3.5 py-2 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs font-mono font-semibold flex items-center gap-2">
+              <Shield className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>{authNotice}</span>
+            </div>
+          )}
         </div>
 
         {/* Dynamic Content Area: Profile Selection vs. PIN Pad */}

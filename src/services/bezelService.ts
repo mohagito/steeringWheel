@@ -365,7 +365,8 @@ export async function executeBezelNewTruck(params: {
         id: `it-${idx + 1}-${Date.now()}`,
         reference: it.reference.trim(),
         quantity: Number(it.quantity) || 0,
-        destinationStock: it.destinationStock
+        destinationStock: it.destinationStock,
+        operationId: operationsCreated[idx]?.id
       })),
       totalQuantity: totalQty,
       totalBoxes: params.items.length,
@@ -1686,6 +1687,593 @@ export async function deleteBezelDeliveryInvoice(params: {
     }
   }
   return count;
+}
+
+/**
+ * 10. BEZEL INVOICE ITEM ATOMIC STOCK HELPERS, EDIT & DELETE
+ * Pure stock calculators ensure exact non-negative stock math and allow isolated testing.
+ */
+export function computeBezelInvoiceItemDeleteStock(params: {
+  reference: string;
+  stock1: number;
+  stock2: number;
+  quantity: number;
+  destinationStock: "STOCK 1" | "STOCK 2";
+}): { stock1: number; stock2: number; totalStock: number } {
+  const qty = Number(params.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Error("Invalid invoice item quantity.");
+  }
+
+  let s1 = Number(params.stock1) || 0;
+  let s2 = Number(params.stock2) || 0;
+
+  if (params.destinationStock === "STOCK 1") {
+    if (s1 < qty) {
+      throw new Error(
+        `Insufficient STOCK 1 on ${params.reference} (available: ${s1} PCS, item quantity: ${qty} PCS). Reverse downstream movements before deleting.`
+      );
+    }
+    s1 -= qty;
+  } else {
+    if (s2 < qty) {
+      throw new Error(
+        `Insufficient STOCK 2 on ${params.reference} (available: ${s2} PCS, item quantity: ${qty} PCS). Reverse downstream movements before deleting.`
+      );
+    }
+    s2 -= qty;
+  }
+
+  return { stock1: s1, stock2: s2, totalStock: s1 + s2 };
+}
+
+export function computeBezelInvoiceItemEditStockSameRef(params: {
+  reference: string;
+  stock1: number;
+  stock2: number;
+  oldQuantity: number;
+  oldDestinationStock: "STOCK 1" | "STOCK 2";
+  newQuantity: number;
+  newDestinationStock: "STOCK 1" | "STOCK 2";
+}): { stock1: number; stock2: number; totalStock: number } {
+  const oldQty = Number(params.oldQuantity);
+  const newQty = Number(params.newQuantity);
+  if (!Number.isInteger(newQty) || newQty <= 0) {
+    throw new Error("Quantity must be a positive whole number.");
+  }
+
+  let s1 = Number(params.stock1) || 0;
+  let s2 = Number(params.stock2) || 0;
+
+  // Revert old incoming item
+  if (params.oldDestinationStock === "STOCK 1") s1 -= oldQty;
+  else s2 -= oldQty;
+
+  // Apply updated incoming item
+  if (params.newDestinationStock === "STOCK 1") s1 += newQty;
+  else s2 += newQty;
+
+  if (s1 < 0) {
+    throw new Error(
+      `Cannot apply change on ${params.reference}: STOCK 1 would become negative (${s1} PCS). Current STOCK 1 is ${params.stock1} PCS.`
+    );
+  }
+  if (s2 < 0) {
+    throw new Error(
+      `Cannot apply change on ${params.reference}: STOCK 2 would become negative (${s2} PCS). Current STOCK 2 is ${params.stock2} PCS.`
+    );
+  }
+
+  return { stock1: s1, stock2: s2, totalStock: s1 + s2 };
+}
+
+export function computeBezelInvoiceItemEditStockCrossRef(params: {
+  oldReference: string;
+  oldStock1: number;
+  oldStock2: number;
+  oldQuantity: number;
+  oldDestinationStock: "STOCK 1" | "STOCK 2";
+  newReference: string;
+  newStock1: number;
+  newStock2: number;
+  newQuantity: number;
+  newDestinationStock: "STOCK 1" | "STOCK 2";
+}): {
+  oldRef: { stock1: number; stock2: number; totalStock: number };
+  newRef: { stock1: number; stock2: number; totalStock: number };
+} {
+  const newQty = Number(params.newQuantity);
+  if (!Number.isInteger(newQty) || newQty <= 0) {
+    throw new Error("Quantity must be a positive whole number.");
+  }
+
+  const oldRefResult = computeBezelInvoiceItemDeleteStock({
+    reference: params.oldReference,
+    stock1: params.oldStock1,
+    stock2: params.oldStock2,
+    quantity: params.oldQuantity,
+    destinationStock: params.oldDestinationStock
+  });
+
+  let newS1 = Number(params.newStock1) || 0;
+  let newS2 = Number(params.newStock2) || 0;
+  if (params.newDestinationStock === "STOCK 1") newS1 += newQty;
+  else newS2 += newQty;
+
+  return {
+    oldRef: oldRefResult,
+    newRef: { stock1: newS1, stock2: newS2, totalStock: newS1 + newS2 }
+  };
+}
+
+const inFlightInvoiceItemOps = new Set<string>();
+
+/**
+ * Resolves the linked NEW_TRUCK bezel_operations document ID for an invoice item.
+ * Uses direct `item.operationId` when present, or falls back to matching historical operations
+ * by reference, quantity, destination stock, and invoice timestamp / number.
+ */
+async function findMatchingNewTruckOperationId(params: {
+  invoice: BezelInvoice;
+  item: BezelInvoice["items"][number];
+}): Promise<string | null> {
+  if (params.item.operationId) {
+    return params.item.operationId;
+  }
+
+  try {
+    const q = query(
+      collection(db, "bezel_operations"),
+      where("operationType", "==", "NEW_TRUCK")
+    );
+    const snap = await getDocs(q);
+    const targetRef = params.item.reference.trim().toUpperCase();
+    const targetQty = Number(params.item.quantity);
+    const targetDest = params.item.destinationStock;
+    const invNum = (params.invoice.invoiceNumber || "").trim().toUpperCase();
+    const invTs = typeof params.invoice.timestamp === "string" ? params.invoice.timestamp : "";
+
+    let fallbackMatchId: string | null = null;
+    for (const d of snap.docs) {
+      const op = d.data() as BezelOperation;
+      if (op.status === "reversed") continue;
+      if ((op.reference || "").trim().toUpperCase() !== targetRef) continue;
+      if (Number(op.quantity) !== targetQty) continue;
+      if (op.destinationStock !== targetDest) continue;
+
+      const opTs = typeof op.timestamp === "string" ? op.timestamp : "";
+      const opInv = (op.invoiceNumber || "").trim().toUpperCase();
+
+      if (invTs && opTs === invTs) {
+        return d.id;
+      }
+      if (!fallbackMatchId && invNum && opInv === invNum) {
+        fallbackMatchId = d.id;
+      }
+    }
+    return fallbackMatchId;
+  } catch (err) {
+    console.warn("Could not look up linked bezel_operations record:", err);
+    return null;
+  }
+}
+
+/**
+ * Atomically deletes a single item row from a Bezel incoming invoice,
+ * deducts its quantity from the target Bezel reference stock (STOCK 1 or STOCK 2),
+ * removes the linked NEW_TRUCK operation log if present, and updates (or removes if empty) the invoice.
+ */
+export async function deleteBezelInvoiceItem(params: {
+  invoiceId: string;
+  itemId?: string;
+  itemIndex: number;
+  operatorName: string;
+}): Promise<{ invoiceDeleted: boolean; removedReference: string; removedQuantity: number; destinationStock: "STOCK 1" | "STOCK 2" }> {
+  const lockKey = `del:${params.invoiceId}:${params.itemId || params.itemIndex}`;
+  if (inFlightInvoiceItemOps.has(lockKey)) {
+    throw new Error("Deletion is already in progress for this invoice item.");
+  }
+  inFlightInvoiceItemOps.add(lockKey);
+
+  try {
+    const invoiceDocRef = doc(db, "bezel_invoices", params.invoiceId);
+    const preSnap = await getDoc(invoiceDocRef);
+    if (!preSnap.exists()) {
+      throw new Error("Invoice record not found.");
+    }
+    const preInvoice = { id: preSnap.id, ...preSnap.data() } as BezelInvoice;
+    const preItems = Array.isArray(preInvoice.items) ? preInvoice.items : [];
+    const preIdx = params.itemId
+      ? preItems.findIndex((it) => it.id === params.itemId)
+      : params.itemIndex;
+    const preItem = preIdx >= 0 ? preItems[preIdx] : preItems[params.itemIndex];
+    if (!preItem) {
+      throw new Error("Invoice item not found or already deleted.");
+    }
+
+    const candidateOpId = await findMatchingNewTruckOperationId({
+      invoice: preInvoice,
+      item: preItem
+    });
+
+    const nowIso = new Date().toISOString();
+    let resultSummary = {
+      invoiceDeleted: false,
+      removedReference: preItem.reference.trim().toUpperCase(),
+      removedQuantity: Number(preItem.quantity),
+      destinationStock: preItem.destinationStock
+    };
+
+    await runTransaction(db, async (transaction) => {
+      // 1. Authoritative transaction reads (ALL reads before writes)
+      const invSnap = await transaction.get(invoiceDocRef);
+      if (!invSnap.exists()) {
+        throw new Error("Invoice record not found.");
+      }
+
+      const invoiceData = { id: invSnap.id, ...invSnap.data() } as BezelInvoice;
+      const items = Array.isArray(invoiceData.items) ? [...invoiceData.items] : [];
+      const targetIdx = params.itemId
+        ? items.findIndex((it) => it.id === params.itemId)
+        : params.itemIndex;
+
+      if (targetIdx < 0 || targetIdx >= items.length) {
+        throw new Error("Invoice item not found or already deleted.");
+      }
+
+      const targetItem = items[targetIdx];
+      const refCode = targetItem.reference.trim();
+      const refDocRef = doc(db, "bezel_references", refCode);
+      const opDocRef = candidateOpId ? doc(db, "bezel_operations", candidateOpId) : null;
+
+      const [refSnap, opSnap] = await Promise.all([
+        transaction.get(refDocRef),
+        opDocRef ? transaction.get(opDocRef) : Promise.resolve(null)
+      ]);
+
+      const opData = opSnap && opSnap.exists() ? (opSnap.data() as BezelOperation) : null;
+      const alreadyReversed = opData?.status === "reversed";
+
+      if (!alreadyReversed) {
+        if (!refSnap.exists()) {
+          throw new Error(`Associated Bezel reference ${refCode} not found.`);
+        }
+        const refData = refSnap.data() as BezelReference;
+        const nextStock = computeBezelInvoiceItemDeleteStock({
+          reference: refCode,
+          stock1: refData.stock1 || 0,
+          stock2: refData.stock2 || 0,
+          quantity: Number(targetItem.quantity),
+          destinationStock: targetItem.destinationStock
+        });
+
+        transaction.update(
+          refDocRef,
+          cleanData({
+            stock1: nextStock.stock1,
+            stock2: nextStock.stock2,
+            totalStock: nextStock.totalStock,
+            updatedAt: nowIso,
+            lastOperation: "DELETE_INVOICE_ITEM",
+            serverTimestamp: serverTimestamp()
+          })
+        );
+      }
+
+      // 2. Keep bezel_operations synchronized
+      if (opDocRef && opSnap && opSnap.exists()) {
+        transaction.delete(opDocRef);
+      }
+
+      // 3. Remove item from bezel_invoices (or delete invoice if last item removed)
+      const remainingItems = items.filter((_, idx) => idx !== targetIdx);
+      if (remainingItems.length === 0) {
+        transaction.delete(invoiceDocRef);
+        resultSummary = {
+          invoiceDeleted: true,
+          removedReference: refCode,
+          removedQuantity: Number(targetItem.quantity),
+          destinationStock: targetItem.destinationStock
+        };
+      } else {
+        const nextTotalQty = remainingItems.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+        const nextUniqueRefs = Array.from(new Set(remainingItems.map((it) => it.reference.trim())));
+        transaction.update(
+          invoiceDocRef,
+          cleanData({
+            items: remainingItems,
+            totalQuantity: nextTotalQty,
+            totalBoxes: remainingItems.length,
+            references: nextUniqueRefs,
+            updatedAt: nowIso,
+            lastEditedBy: params.operatorName,
+            serverTimestamp: serverTimestamp()
+          })
+        );
+        resultSummary = {
+          invoiceDeleted: false,
+          removedReference: refCode,
+          removedQuantity: Number(targetItem.quantity),
+          destinationStock: targetItem.destinationStock
+        };
+      }
+    });
+
+    return resultSummary;
+  } finally {
+    inFlightInvoiceItemOps.delete(lockKey);
+  }
+}
+
+/**
+ * Atomically modifies a single item row inside a Bezel incoming invoice
+ * (quantity, reference, and/or destination stock), adjusts the affected Bezel reference stock(s),
+ * synchronizes the linked NEW_TRUCK operation log if present, and recalculates invoice totals.
+ */
+export async function editBezelInvoiceItem(params: {
+  invoiceId: string;
+  itemId?: string;
+  itemIndex: number;
+  newReference: string;
+  newQuantity: number;
+  newDestinationStock: "STOCK 1" | "STOCK 2";
+  operatorName: string;
+}): Promise<{
+  oldReference: string;
+  newReference: string;
+  oldQuantity: number;
+  newQuantity: number;
+  oldDestinationStock: "STOCK 1" | "STOCK 2";
+  newDestinationStock: "STOCK 1" | "STOCK 2";
+  changed: boolean;
+}> {
+  const newQty = Number(params.newQuantity);
+  if (!Number.isInteger(newQty) || newQty <= 0) {
+    throw new Error("Quantity must be a positive whole number.");
+  }
+  const cleanNewRef = (params.newReference || "").trim();
+  if (!cleanNewRef) {
+    throw new Error("A valid Bezel reference is required.");
+  }
+  if (params.newDestinationStock !== "STOCK 1" && params.newDestinationStock !== "STOCK 2") {
+    throw new Error("Destination stock must be STOCK 1 or STOCK 2.");
+  }
+
+  const lockKey = `edit:${params.invoiceId}:${params.itemId || params.itemIndex}`;
+  if (inFlightInvoiceItemOps.has(lockKey)) {
+    throw new Error("An edit is already in progress for this invoice item.");
+  }
+  inFlightInvoiceItemOps.add(lockKey);
+
+  try {
+    const invoiceDocRef = doc(db, "bezel_invoices", params.invoiceId);
+    const preSnap = await getDoc(invoiceDocRef);
+    if (!preSnap.exists()) {
+      throw new Error("Invoice record not found.");
+    }
+    const preInvoice = { id: preSnap.id, ...preSnap.data() } as BezelInvoice;
+    const preItems = Array.isArray(preInvoice.items) ? preInvoice.items : [];
+    const preIdx = params.itemId
+      ? preItems.findIndex((it) => it.id === params.itemId)
+      : params.itemIndex;
+    const preItem = preIdx >= 0 ? preItems[preIdx] : preItems[params.itemIndex];
+    if (!preItem) {
+      throw new Error("Invoice item not found.");
+    }
+
+    const candidateOpId = await findMatchingNewTruckOperationId({
+      invoice: preInvoice,
+      item: preItem
+    });
+
+    const nowIso = new Date().toISOString();
+    let summary = {
+      oldReference: preItem.reference.trim(),
+      newReference: cleanNewRef,
+      oldQuantity: Number(preItem.quantity),
+      newQuantity: newQty,
+      oldDestinationStock: preItem.destinationStock,
+      newDestinationStock: params.newDestinationStock,
+      changed: false
+    };
+
+    await runTransaction(db, async (transaction) => {
+      const invSnap = await transaction.get(invoiceDocRef);
+      if (!invSnap.exists()) {
+        throw new Error("Invoice record not found.");
+      }
+
+      const invoiceData = { id: invSnap.id, ...invSnap.data() } as BezelInvoice;
+      const items = Array.isArray(invoiceData.items) ? [...invoiceData.items] : [];
+      const targetIdx = params.itemId
+        ? items.findIndex((it) => it.id === params.itemId)
+        : params.itemIndex;
+
+      if (targetIdx < 0 || targetIdx >= items.length) {
+        throw new Error("Invoice item not found.");
+      }
+
+      const oldItem = items[targetIdx];
+      const oldRefCode = oldItem.reference.trim();
+      const oldQty = Number(oldItem.quantity);
+      const oldDest = oldItem.destinationStock;
+
+      summary = {
+        oldReference: oldRefCode,
+        newReference: cleanNewRef,
+        oldQuantity: oldQty,
+        newQuantity: newQty,
+        oldDestinationStock: oldDest,
+        newDestinationStock: params.newDestinationStock,
+        changed:
+          oldRefCode !== cleanNewRef ||
+          oldQty !== newQty ||
+          oldDest !== params.newDestinationStock
+      };
+
+      if (!summary.changed) {
+        return;
+      }
+
+      const opDocRef = candidateOpId ? doc(db, "bezel_operations", candidateOpId) : null;
+
+      if (oldRefCode === cleanNewRef) {
+        const refDocRef = doc(db, "bezel_references", oldRefCode);
+        const [refSnap, opSnap] = await Promise.all([
+          transaction.get(refDocRef),
+          opDocRef ? transaction.get(opDocRef) : Promise.resolve(null)
+        ]);
+
+        const opData = opSnap && opSnap.exists() ? (opSnap.data() as BezelOperation) : null;
+        if (opData?.status === "reversed") {
+          throw new Error("This invoice item's stock operation was already reversed and cannot be edited.");
+        }
+        if (!refSnap.exists()) {
+          throw new Error(`Bezel reference ${oldRefCode} not found.`);
+        }
+
+        const refData = refSnap.data() as BezelReference;
+        const nextStock = computeBezelInvoiceItemEditStockSameRef({
+          reference: oldRefCode,
+          stock1: refData.stock1 || 0,
+          stock2: refData.stock2 || 0,
+          oldQuantity: oldQty,
+          oldDestinationStock: oldDest,
+          newQuantity: newQty,
+          newDestinationStock: params.newDestinationStock
+        });
+
+        transaction.update(
+          refDocRef,
+          cleanData({
+            stock1: nextStock.stock1,
+            stock2: nextStock.stock2,
+            totalStock: nextStock.totalStock,
+            updatedAt: nowIso,
+            lastOperation: "EDIT_INVOICE_ITEM",
+            serverTimestamp: serverTimestamp()
+          })
+        );
+
+        if (opDocRef && opSnap && opSnap.exists()) {
+          transaction.update(
+            opDocRef,
+            cleanData({
+              quantity: newQty,
+              reference: cleanNewRef,
+              destinationStock: params.newDestinationStock,
+              updatedAt: nowIso,
+              lastEditedBy: params.operatorName
+            })
+          );
+        }
+      } else {
+        const oldRefDocRef = doc(db, "bezel_references", oldRefCode);
+        const newRefDocRef = doc(db, "bezel_references", cleanNewRef);
+        const [oldSnap, newSnap, opSnap] = await Promise.all([
+          transaction.get(oldRefDocRef),
+          transaction.get(newRefDocRef),
+          opDocRef ? transaction.get(opDocRef) : Promise.resolve(null)
+        ]);
+
+        const opData = opSnap && opSnap.exists() ? (opSnap.data() as BezelOperation) : null;
+        if (opData?.status === "reversed") {
+          throw new Error("This invoice item's stock operation was already reversed and cannot be edited.");
+        }
+        if (!oldSnap.exists()) {
+          throw new Error(`Original Bezel reference ${oldRefCode} not found.`);
+        }
+        if (!newSnap.exists()) {
+          throw new Error(`Target Bezel reference ${cleanNewRef} not found.`);
+        }
+
+        const oldRefData = oldSnap.data() as BezelReference;
+        const newRefData = newSnap.data() as BezelReference;
+        const nextCross = computeBezelInvoiceItemEditStockCrossRef({
+          oldReference: oldRefCode,
+          oldStock1: oldRefData.stock1 || 0,
+          oldStock2: oldRefData.stock2 || 0,
+          oldQuantity: oldQty,
+          oldDestinationStock: oldDest,
+          newReference: cleanNewRef,
+          newStock1: newRefData.stock1 || 0,
+          newStock2: newRefData.stock2 || 0,
+          newQuantity: newQty,
+          newDestinationStock: params.newDestinationStock
+        });
+
+        transaction.update(
+          oldRefDocRef,
+          cleanData({
+            stock1: nextCross.oldRef.stock1,
+            stock2: nextCross.oldRef.stock2,
+            totalStock: nextCross.oldRef.totalStock,
+            updatedAt: nowIso,
+            lastOperation: "EDIT_INVOICE_ITEM_FROM",
+            serverTimestamp: serverTimestamp()
+          })
+        );
+
+        transaction.update(
+          newRefDocRef,
+          cleanData({
+            stock1: nextCross.newRef.stock1,
+            stock2: nextCross.newRef.stock2,
+            totalStock: nextCross.newRef.totalStock,
+            updatedAt: nowIso,
+            lastOperation: "EDIT_INVOICE_ITEM_TO",
+            serverTimestamp: serverTimestamp()
+          })
+        );
+
+        if (opDocRef && opSnap && opSnap.exists()) {
+          transaction.update(
+            opDocRef,
+            cleanData({
+              quantity: newQty,
+              reference: cleanNewRef,
+              destinationStock: params.newDestinationStock,
+              updatedAt: nowIso,
+              lastEditedBy: params.operatorName
+            })
+          );
+        }
+      }
+
+      // Update invoice item and recalculate totals
+      const updatedItems = items.map((it, idx) =>
+        idx === targetIdx
+          ? cleanData({
+              ...it,
+              reference: cleanNewRef,
+              quantity: newQty,
+              destinationStock: params.newDestinationStock,
+              ...(candidateOpId ? { operationId: candidateOpId } : {})
+            })
+          : it
+      );
+
+      const nextTotalQty = updatedItems.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+      const nextUniqueRefs = Array.from(new Set(updatedItems.map((it) => it.reference.trim())));
+
+      transaction.update(
+        invoiceDocRef,
+        cleanData({
+          items: updatedItems,
+          totalQuantity: nextTotalQty,
+          totalBoxes: updatedItems.length,
+          references: nextUniqueRefs,
+          updatedAt: nowIso,
+          lastEditedBy: params.operatorName,
+          serverTimestamp: serverTimestamp()
+        })
+      );
+    });
+
+    return summary;
+  } finally {
+    inFlightInvoiceItemOps.delete(lockKey);
+  }
 }
 
 

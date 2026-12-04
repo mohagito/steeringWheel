@@ -4,7 +4,7 @@ import { doc } from "firebase/firestore";
 import { db } from "../firebase";
 import { Reference, User } from "../types";
 import { CustomReferenceSelect } from "./CustomReferenceSelect";
-import { executeProtectedStockOperation } from "../services/protectionLayer";
+import { executeProtectedStockOperation, assertInvoiceNumberNotDuplicate } from "../services/protectionLayer";
 
 interface IncomingItem {
   id: string;
@@ -94,6 +94,13 @@ export default function IncomingReceiptModal({
 
     try {
       const operatorName = currentUser.fullName || currentUser.username || "Operator";
+
+      // Strictly block duplicate invoice number across invoices & mesh_excel_invoices
+      await assertInvoiceNumberNotDuplicate(invNum, {
+        operatorName,
+        attemptedOperation: "INCOMING_RECEIPT"
+      });
+
       const now = new Date().toISOString();
       const calculatedTotal = validItems.reduce((sum, it) => sum + it.quantity, 0);
 

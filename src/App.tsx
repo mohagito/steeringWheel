@@ -4,7 +4,7 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { seedDatabaseIfNeeded, resetDatabaseToPristineState } from "./seeder";
-import { Box, Adjustment, User, Reference, Delivery, Production, InventoryTransaction, ScrapEntry, ReceivingInvoice, ScannedInvoiceBox, DisassemblyEntry, ArchivedInvoice } from "./types";
+import { Box, Adjustment, User, Reference, Delivery, Production, InventoryTransaction, ScrapEntry, ReceivingInvoice, ScannedInvoiceBox, DisassemblyEntry, ArchivedInvoice, MeshExcelInvoicePublic } from "./types";
 import { compareTimestampsDesc, getMoroccoTodayDateString, normalizeDocTimestamps } from "./utils/timeUtils";
 import RoleGate from "./components/RoleGate";
 import DashboardOverview from "./components/DashboardOverview";
@@ -24,6 +24,7 @@ import ModuleSelection from "./components/ModuleSelection";
 import BezelWorkspace from "./components/BezelWorkspace";
 import DesassemblageWorkspace from "./components/DesassemblageWorkspace";
 import MeshInventoryWorkspace from "./components/MeshInventoryWorkspace";
+import MeshVerificationReportWorkspace from "./components/MeshVerificationReportWorkspace";
 
 import DailyProductionWorkspace from "./components/DailyProductionWorkspace";
 import { LowStockAlertModal } from "./components/LowStockAlertModal";
@@ -32,9 +33,10 @@ import { motion, AnimatePresence } from "motion/react";
 import { 
   LayoutDashboard, Scan, ClipboardCheck, Settings, LogOut, 
   RefreshCw, CheckSquare, Shield, HelpCircle, Database, Truck, Factory, Trash2, FolderTree, FileText,
-  AlertTriangle, History, Layers, ArrowLeft, FileSpreadsheet, Hammer, Archive
+  AlertTriangle, History, Layers, ArrowLeft, FileSpreadsheet, Hammer, Archive, FileBarChart2
 } from "lucide-react";
 import { subscribeToArchivedInvoices } from "./services/invoiceArchiveService";
+import { subscribeToMeshExcelInvoices } from "./services/meshExcelWorkflowService";
 import {
   executeProtectedDeliveries,
   executeProtectedTransfer,
@@ -49,6 +51,7 @@ import {
   executeProtectedUpdateDelivery,
   executeProtectedApproveInvoice,
   executeProtectedUpdateInvoice,
+  assertInvoiceNumberNotDuplicate,
   executeProtectedAdjustment,
   executeProtectedEditOperation,
   executeProtectedDeleteOrReverseOperation,
@@ -84,12 +87,13 @@ export default function App() {
   const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
   const [scraps, setScraps] = useState<ScrapEntry[]>([]);
   const [invoices, setInvoices] = useState<ReceivingInvoice[]>([]);
+  const [meshExcelInvoices, setMeshExcelInvoices] = useState<MeshExcelInvoicePublic[]>([]);
   const [archivedInvoices, setArchivedInvoices] = useState<ArchivedInvoice[]>([]);
   const [disassemblies, setDisassemblies] = useState<DisassemblyEntry[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [stockInventoryInitialRef, setStockInventoryInitialRef] = useState<string>("");
-  const [activeTab, setActiveTab] = useState<"dashboard" | "stock" | "stock-inventory" | "invoices" | "invoice-archive" | "operator" | "pegadas" | "records" | "supervisor" | "admin" | "deliveries" | "production" | "daily-production-demo" | "desassemblage" | "scrap" | "manage-references">(() => {
+  const [activeTab, setActiveTab] = useState<"dashboard" | "stock" | "stock-inventory" | "invoices" | "verification-report" | "invoice-archive" | "operator" | "pegadas" | "records" | "supervisor" | "admin" | "deliveries" | "production" | "daily-production-demo" | "desassemblage" | "scrap" | "manage-references">(() => {
     try {
       const savedUser = sessionStorage.getItem("epp_current_user");
       const savedTab = sessionStorage.getItem("epp_active_tab") as any;
@@ -123,6 +127,17 @@ export default function App() {
     return null;
   });
   const [isGlobalLowStockModalOpen, setIsGlobalLowStockModalOpen] = useState(false);
+  const [pendingDeepLinkMeshInvoiceId, setPendingDeepLinkMeshInvoiceId] = useState<string | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = params.get("openMeshInvoice");
+      if (!raw) return null;
+      const cleaned = raw.trim().slice(0, 128);
+      return /^[a-zA-Z0-9_\-:.]+$/.test(cleaned) ? cleaned : null;
+    } catch {
+      return null;
+    }
+  });
 
   // Authoritative real-time low stock calculation (Stock 1 + Stock 2 < 100 PCS)
   const lowStockReferences = useMemo(() => {
@@ -181,6 +196,33 @@ export default function App() {
     }
   }, [activeModule]);
 
+  // Authenticated deep-link routing for Manager "OPEN INVOICE" email button (?openMeshInvoice=<id>)
+  useEffect(() => {
+    if (!pendingDeepLinkMeshInvoiceId || !currentUser) return;
+
+    const cleanUrlQuery = () => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("openMeshInvoice");
+        window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+      } catch {}
+    };
+
+    if (currentUser.role === "admin" || currentUser.role === "supervisor") {
+      setActiveModule("meshes");
+      setActiveTab("invoices");
+      cleanUrlQuery();
+    } else {
+      cleanUrlQuery();
+      setPendingDeepLinkMeshInvoiceId(null);
+      Swal.fire({
+        icon: "error",
+        title: "Manager Authorization Required",
+        text: "Only an authenticated Manager or Supervisor can open the Pending Invoice Recap comparison page."
+      });
+    }
+  }, [pendingDeepLinkMeshInvoiceId, currentUser]);
+
   const handleOpenStockInventory = (refCode?: string) => {
     setStockInventoryInitialRef(refCode || "");
     setActiveTab("stock-inventory");
@@ -198,6 +240,7 @@ export default function App() {
     let unsubTransactions: (() => void) | null = null;
     let unsubScraps: (() => void) | null = null;
     let unsubInvoices: (() => void) | null = null;
+    let unsubMeshExcelInvoices: (() => void) | null = null;
     let unsubArchivedInvoices: (() => void) | null = null;
     let unsubDisassemblies: (() => void) | null = null;
 
@@ -445,6 +488,14 @@ export default function App() {
         handleSnapshotError("invoices")
       );
 
+      // Subscribing to Operator-safe blind Excel Mesh Verification metadata (NEVER subscribes to private expected data)
+      unsubMeshExcelInvoices = subscribeToMeshExcelInvoices(
+        (list) => {
+          setMeshExcelInvoices(list);
+        },
+        handleSnapshotError("mesh_excel_invoices")
+      );
+
       // Subscribing to Archived Invoices repository
       unsubArchivedInvoices = subscribeToArchivedInvoices(
         (list) => {
@@ -485,6 +536,7 @@ export default function App() {
       if (unsubTransactions) unsubTransactions();
       if (unsubScraps) unsubScraps();
       if (unsubInvoices) unsubInvoices();
+      if (unsubMeshExcelInvoices) unsubMeshExcelInvoices();
       if (unsubArchivedInvoices) unsubArchivedInvoices();
       if (unsubDisassemblies) unsubDisassemblies();
       if (unsubUsers) unsubUsers();
@@ -684,6 +736,11 @@ export default function App() {
 
   // Action: Save or update a pending receiving invoice session in Firestore
   const handleSavePendingInvoice = async (invoice: ReceivingInvoice) => {
+    await assertInvoiceNumberNotDuplicate(invoice.invoiceNumber, {
+      excludeInvoiceId: invoice.id,
+      operatorName: currentUser?.fullName || invoice.operator,
+      attemptedOperation: "INVOICE_SAVE_PENDING"
+    });
     const invoiceRef = doc(db, "invoices", invoice.id);
     await setDoc(invoiceRef, cleanUndefined(invoice), { merge: true });
   };
@@ -1242,8 +1299,18 @@ export default function App() {
   if (!currentUser) {
     return (
       <RoleGate 
+        authNotice={
+          pendingDeepLinkMeshInvoiceId
+            ? "Sign in with Manager account to open Pending Invoice Recap comparison."
+            : null
+        }
         onLogin={(user) => {
           setCurrentUser(user);
+          if (pendingDeepLinkMeshInvoiceId && (user.role === "admin" || user.role === "supervisor")) {
+            setActiveModule("meshes");
+            setActiveTab("invoices");
+            return;
+          }
           // Show the clean module selection screen [ MESHES ] / [ BEZEL ] for all users
           setActiveModule(null);
           sessionStorage.removeItem("epp_active_module");
@@ -1395,6 +1462,29 @@ export default function App() {
                 <span>Invoices</span>
               </div>
             </button>
+
+            {/* Manager Verification & Stock 1 Audit Reports Tab */}
+            {(currentUser.role === "admin" || currentUser.role === "supervisor") && (
+              <button
+                onClick={() => setActiveTab("verification-report")}
+                id="nav-tab-verification-report"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center justify-between gap-2 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "verification-report"
+                    ? "text-emerald-400 font-bold bg-[#0f1e36] border-emerald-400"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <FileBarChart2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                  <span>Verification Reports</span>
+                </div>
+                {meshExcelInvoices.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    {meshExcelInvoices.length}
+                  </span>
+                )}
+              </button>
+            )}
 
 
 
@@ -1650,6 +1740,7 @@ export default function App() {
               {activeTab === "dashboard" && "Operational Dashboard"}
               {activeTab === "stock" && "Real-time Stock Inventory"}
               {activeTab === "invoices" && "Stock 1 Incoming Invoices & Verification"}
+              {activeTab === "verification-report" && "Mesh Excel Verification & Stock 1 Audit Reports"}
               {activeTab === "deliveries" && "Customer Deliveries & Dispatches"}
               {activeTab === "production" && "Daily Production Consumption"}
               {activeTab === "daily-production-demo" && "Daily Production — Sheets Intake & Stock 3 Validation"}
@@ -1770,6 +1861,7 @@ export default function App() {
               {activeTab === "invoices" && (
                 <InvoicesWorkspace
                   invoices={invoices}
+                  meshExcelInvoices={meshExcelInvoices}
                   transactions={transactions}
                   references={references}
                   currentUser={currentUser}
@@ -1778,6 +1870,18 @@ export default function App() {
                   onClearAllInvoices={handleClearAllInvoices}
                   onUpdateInvoice={handleUpdateInvoice}
                   onApproveInvoice={handleApproveInvoice}
+                  initialOpenExcelInvoiceId={pendingDeepLinkMeshInvoiceId}
+                  onClearInitialOpenExcelInvoice={() => setPendingDeepLinkMeshInvoiceId(null)}
+                />
+              )}
+
+              {activeTab === "verification-report" && (currentUser.role === "admin" || currentUser.role === "supervisor") && (
+                <MeshVerificationReportWorkspace
+                  meshExcelInvoices={meshExcelInvoices}
+                  references={references}
+                  transactions={transactions}
+                  currentUser={currentUser}
+                  onNavigateToInvoices={() => setActiveTab("invoices")}
                 />
               )}
 
@@ -1873,6 +1977,7 @@ export default function App() {
                   adjustments={adjustments} 
                   references={references}
                   invoices={invoices}
+                  meshExcelInvoices={meshExcelInvoices}
                   currentUser={currentUser} 
                   onSubmitAdjustment={handleSubmitAdjustment}
                   onSavePendingInvoice={handleSavePendingInvoice}

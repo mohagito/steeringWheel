@@ -1,14 +1,16 @@
 import React, { useState, useMemo, useEffect } from "react";
-import { ReceivingInvoice, ScannedInvoiceBox, Reference, InventoryTransaction, User, Delivery, InvoiceSourceType } from "../types";
+import { ReceivingInvoice, ScannedInvoiceBox, Reference, InventoryTransaction, User, Delivery, InvoiceSourceType, MeshExcelInvoicePublic } from "../types";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   FileText, Search, Calendar, User as UserIcon, CheckCircle2, 
   Clock, XCircle, Download, Printer, Eye, X, Layers, 
   Boxes, TrendingUp, AlertTriangle, ArrowUpDown, ChevronRight,
   Shield, ShieldCheck, RefreshCw, Hash, PackageCheck, Filter, ArrowUpRight,
-  Trash2, AlertCircle, Pencil, Plus, Save, RotateCcw, CornerDownLeft
+  Trash2, AlertCircle, Pencil, Plus, Save, RotateCcw, CornerDownLeft, FileSpreadsheet
 } from "lucide-react";
 import Swal from "sweetalert2";
+import MeshExcelIncomingModal from "./MeshExcelIncomingModal";
+import MeshExcelVerificationPanel from "./MeshExcelVerificationPanel";
 import { CustomSelect } from "./CustomSelect";
 import { 
   formatSystemTime, 
@@ -21,6 +23,7 @@ import { executeProtectedApproveInvoice } from "../services/protectionLayer";
 
 interface InvoicesWorkspaceProps {
   invoices: ReceivingInvoice[];
+  meshExcelInvoices?: MeshExcelInvoicePublic[];
   transactions: InventoryTransaction[];
   references: Reference[];
   currentUser: User;
@@ -29,10 +32,13 @@ interface InvoicesWorkspaceProps {
   onClearAllInvoices?: () => Promise<void>;
   onUpdateInvoice?: (updatedInvoice: ReceivingInvoice, previousInvoice?: ReceivingInvoice) => Promise<void>;
   onApproveInvoice?: (invoiceId: string) => Promise<void>;
+  initialOpenExcelInvoiceId?: string | null;
+  onClearInitialOpenExcelInvoice?: () => void;
 }
 
 export default function InvoicesWorkspace({
   invoices,
+  meshExcelInvoices = [],
   transactions,
   references,
   currentUser,
@@ -40,8 +46,31 @@ export default function InvoicesWorkspace({
   onDeleteInvoice,
   onClearAllInvoices,
   onUpdateInvoice,
-  onApproveInvoice
+  onApproveInvoice,
+  initialOpenExcelInvoiceId,
+  onClearInitialOpenExcelInvoice
 }: InvoicesWorkspaceProps) {
+  const isManagerOrSupervisor = currentUser.role === "admin" || currentUser.role === "supervisor";
+  const [workflowView, setWorkflowView] = useState<"legacy" | "excel_mesh">(
+    initialOpenExcelInvoiceId && isManagerOrSupervisor ? "excel_mesh" : "legacy"
+  );
+  const [isExcelUploadModalOpen, setIsExcelUploadModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (initialOpenExcelInvoiceId && isManagerOrSupervisor) {
+      setWorkflowView("excel_mesh");
+    }
+  }, [initialOpenExcelInvoiceId, isManagerOrSupervisor]);
+  const excelPendingReviewCount = useMemo(
+    () =>
+      meshExcelInvoices.filter(
+        (inv) =>
+          inv.status === "needs_review" ||
+          inv.status === "stock_posting" ||
+          inv.status === "operator_submitted"
+      ).length,
+    [meshExcelInvoices]
+  );
   const [searchQuery, setSearchQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"ALL" | "RAW_MATERIAL" | "RETURN_ZDF_PRECOSIDO" | "RETURN_ZDF_RED_CAGE">("ALL");
   const [dateFilter, setDateFilter] = useState<"all" | "today" | "week" | "month">("all");
@@ -964,7 +993,75 @@ export default function InvoicesWorkspace({
 
   return (
     <div className="space-y-6" id="invoices-workspace-container">
-      
+      {/* Manager Controlled Workflow Switcher: Legacy Incoming vs. Safe Excel Mesh Incoming */}
+      {isManagerOrSupervisor && (
+        <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3" id="invoices-workflow-switcher">
+          <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl font-mono text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => setWorkflowView("legacy")}
+              id="invoices-tab-legacy"
+              className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer flex items-center gap-2 ${
+                workflowView === "legacy"
+                  ? "bg-white text-slate-900 shadow-2xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5 text-blue-600" />
+              <span>Standard Incoming Invoices</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkflowView("excel_mesh")}
+              id="invoices-tab-excel-mesh"
+              className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer flex items-center gap-2 ${
+                workflowView === "excel_mesh"
+                  ? "bg-slate-900 text-white shadow-2xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <FileSpreadsheet className={`w-3.5 h-3.5 ${workflowView === "excel_mesh" ? "text-emerald-400" : "text-emerald-600"}`} />
+              <span>Excel Mesh Incoming &amp; Double Verification</span>
+              <span className={`px-1.5 py-0.5 rounded text-[10px] ${
+                workflowView === "excel_mesh" ? "bg-slate-700 text-emerald-300" : "bg-emerald-100 text-emerald-800"
+              }`}>
+                {meshExcelInvoices.length}
+              </span>
+              {excelPendingReviewCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] bg-blue-600 text-white animate-pulse">
+                  {excelPendingReviewCount} to review
+                </span>
+              )}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setWorkflowView("excel_mesh");
+              setIsExcelUploadModalOpen(true);
+            }}
+            id="invoices-quick-excel-upload-btn"
+            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold font-mono flex items-center gap-2 shadow-2xs transition-all cursor-pointer shrink-0 active:scale-95"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            <span>+ Import Excel Mesh Invoice</span>
+          </button>
+        </div>
+      )}
+
+      {/* Controlled Excel Mesh Incoming & Blind Verification Panel */}
+      {isManagerOrSupervisor && workflowView === "excel_mesh" ? (
+        <MeshExcelVerificationPanel
+          excelInvoices={meshExcelInvoices}
+          references={references}
+          currentUser={currentUser}
+          onOpenUploadModal={() => setIsExcelUploadModalOpen(true)}
+          initialOpenInvoiceId={initialOpenExcelInvoiceId}
+          onClearInitialOpenInvoice={onClearInitialOpenExcelInvoice}
+        />
+      ) : (
+      <>
       {/* Top Banner & KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" id="invoices-kpi-grid">
         
@@ -1409,30 +1506,45 @@ export default function InvoicesWorkspace({
 
                       {/* Status */}
                       <td className="p-3.5 text-center whitespace-nowrap">
-                        {inv.status === "approved" && (
-                          <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-                            inv.sourceType === "RETURN_ZDF_RED_CAGE"
-                              ? "bg-rose-50 text-rose-700 border-rose-200"
-                              : inv.sourceType === "RETURN_ZDF_PRECOSIDO"
-                              ? "bg-teal-50 text-teal-700 border-teal-200"
-                              : "bg-emerald-50 text-emerald-700 border-emerald-200"
-                          }`}>
-                            <CheckCircle2 className="w-3 h-3" />
-                            APPROVED &bull; {inv.targetStock === "Stock 3" ? "S3" : inv.targetStock === "Stock 2" ? "S2" : "S1"}
-                          </span>
-                        )}
-                        {inv.status === "pending" && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                            <Clock className="w-3 h-3 text-amber-600" />
-                            PENDING
-                          </span>
-                        )}
-                        {inv.status === "cancelled" && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
-                            <XCircle className="w-3 h-3 text-rose-600" />
-                            CANCELLED
-                          </span>
-                        )}
+                        <div className="inline-flex flex-col items-center gap-1">
+                          {inv.status === "approved" && (
+                            <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                              inv.sourceType === "RETURN_ZDF_RED_CAGE"
+                                ? "bg-rose-50 text-rose-700 border-rose-200"
+                                : inv.sourceType === "RETURN_ZDF_PRECOSIDO"
+                                ? "bg-teal-50 text-teal-700 border-teal-200"
+                                : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            }`}>
+                              <CheckCircle2 className="w-3 h-3" />
+                              APPROVED &bull; {inv.targetStock === "Stock 3" ? "S3" : inv.targetStock === "Stock 2" ? "S2" : "S1"}
+                            </span>
+                          )}
+                          {inv.status === "pending" && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                              <Clock className="w-3 h-3 text-amber-600" />
+                              PENDING
+                            </span>
+                          )}
+                          {inv.status === "cancelled" && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                              <XCircle className="w-3 h-3 text-rose-600" />
+                              CANCELLED
+                            </span>
+                          )}
+                          {inv.modifiedAfterScanning && (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-300"
+                              title={
+                                inv.modifiedAfterScanningBy
+                                  ? `Modified after scanning by ${inv.modifiedAfterScanningBy}`
+                                  : "Modified after scanning"
+                              }
+                            >
+                              <Pencil className="w-2.5 h-2.5 text-amber-600" />
+                              Modified After Scanning
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Actions */}
@@ -1510,7 +1622,7 @@ export default function InvoicesWorkspace({
                     <FileText className="w-5 h-5" />
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-base sm:text-lg font-bold font-mono text-white">
                         {selectedInvoice.sourceType === "RETURN_ZDF_RED_CAGE" ? "RETURN ZF:" : "INVOICE:"} {selectedInvoice.invoiceNumber}
                       </h2>
@@ -1533,6 +1645,12 @@ export default function InvoicesWorkspace({
                       {selectedInvoice.status === "cancelled" && (
                         <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-rose-500/20 text-rose-300 border border-rose-500/40">
                           CANCELLED
+                        </span>
+                      )}
+                      {selectedInvoice.modifiedAfterScanning && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-500/25 text-amber-200 border border-amber-400/50">
+                          <Pencil className="w-2.5 h-2.5" />
+                          Modified After Scanning
                         </span>
                       )}
                     </div>
@@ -2185,6 +2303,19 @@ export default function InvoicesWorkspace({
           </div>
         )}
       </AnimatePresence>
+      </>
+      )}
+
+      {/* Manager Excel Mesh Incoming Upload & Preview Modal */}
+      {isManagerOrSupervisor && (
+        <MeshExcelIncomingModal
+          isOpen={isExcelUploadModalOpen}
+          onClose={() => setIsExcelUploadModalOpen(false)}
+          references={references}
+          currentUser={currentUser}
+          onSuccess={() => setWorkflowView("excel_mesh")}
+        />
+      )}
 
     </div>
   );
