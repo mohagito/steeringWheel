@@ -138,7 +138,9 @@ export async function signInWithServerPin(params: {
         ? Number(retryHeader) || undefined
         : undefined;
     const fallbackMessage =
-      response.status >= 500
+      response.status === 404
+        ? "Authentication API route not found (HTTP 404). Please redeploy the server."
+        : response.status >= 500
         ? `Authentication server error (HTTP ${response.status}). Please check server configuration.`
         : "Invalid credentials.";
     throw new ClientAuthError(
