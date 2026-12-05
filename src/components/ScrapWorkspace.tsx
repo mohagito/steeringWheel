@@ -351,7 +351,11 @@ export default function ScrapWorkspace({
 
     try {
       setSubmitting(true);
-      const idempotencyKey = `scrap-sub-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const fp = submissions
+        .map((s) => `${s.reference}:${s.stockDeductedFrom}:${s.stock2Subtype || ""}:${s.quantity}:${s.colaStatus || s.condition}`)
+        .sort()
+        .join("|");
+      const idempotencyKey = `scrap-sub-${cleanedInvoice}-${week}-${fp}`;
       await onSubmitScrap(submissions, idempotencyKey);
 
       const msg = `Recorded ${submissions.length} scrap operation(s) for Invoice ${cleanedInvoice} in ${week}.`;
@@ -785,13 +789,13 @@ export default function ScrapWorkspace({
                             </button>
                           </div>
 
-                          {/* Stock 2 Subtype Selection (Normal vs Disassembly) */}
+                          {/* Stock 2 Subtype Selection (Normal S2 vs Unwrapped S2) */}
                           {row.stock === "Stock 2" && (
                             <div className="mt-2 p-2 bg-amber-50/60 border border-amber-200/80 rounded-xl">
                               <div className="flex items-center justify-between mb-1.5">
                                 <span className="text-[10px] font-bold text-slate-700 uppercase font-mono">Deduct from:</span>
                                 <span className={`text-[9px] font-mono font-bold ${(row.stock2Subtype || "normal") === "normal" ? "text-amber-800" : "text-purple-700"}`}>
-                                  {(row.stock2Subtype || "normal") === "normal" ? "Normal S2" : "Disassembly S2"}
+                                  {(row.stock2Subtype || "normal") === "normal" ? "Normal S2" : "Unwrapped S2"}
                                 </span>
                               </div>
                               <div className="grid grid-cols-2 gap-1.5">
@@ -804,7 +808,7 @@ export default function ScrapWorkspace({
                                       : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                                   }`}
                                 >
-                                  NORMAL STOCK 2
+                                  NORMAL S2
                                 </button>
                                 <button
                                   type="button"
@@ -815,7 +819,7 @@ export default function ScrapWorkspace({
                                       : "bg-white border-slate-200 text-purple-700 hover:bg-purple-50"
                                   }`}
                                 >
-                                  DISASSEMBLY STOCK 2
+                                  UNWRAPPED S2
                                 </button>
                               </div>
                             </div>
@@ -873,10 +877,10 @@ export default function ScrapWorkspace({
                               S1: {selectedRefObj.stock1 || 0}
                             </span>
                             <span className={`px-1.5 py-0.5 rounded font-bold transition-colors ${row.stock === "Stock 2" && (row.stock2Subtype || "normal") === "normal" ? "text-amber-900 bg-amber-100 ring-1 ring-amber-300" : "text-slate-600 bg-slate-100"}`}>
-                              S2 Norm: {Math.max(0, selectedRefObj.stock2Normal !== undefined ? selectedRefObj.stock2Normal : (selectedRefObj.stock2 || 0) - (selectedRefObj.stock2Disassembly || 0))}
+                              Normal S2: {Math.max(0, selectedRefObj.stock2Normal !== undefined ? selectedRefObj.stock2Normal : (selectedRefObj.stock2 || 0) - (selectedRefObj.stock2Disassembly || 0))}
                             </span>
                             <span className={`px-1.5 py-0.5 rounded font-bold transition-colors ${row.stock === "Stock 2" && row.stock2Subtype === "disassembly" ? "text-purple-900 bg-purple-100 ring-1 ring-purple-300 font-black" : "text-purple-700 bg-purple-50"}`}>
-                              S2 Disasm: {selectedRefObj.stock2Disassembly || 0}
+                              Unwrapped S2: {selectedRefObj.stock2Disassembly || 0}
                             </span>
                             <span className={`px-1.5 py-0.5 rounded font-bold transition-colors ${row.stock === "Stock 3" ? "text-rose-800 bg-rose-100 ring-1 ring-rose-300" : "text-slate-600 bg-slate-100"}`}>
                               S3: {selectedRefObj.stock3 || 0}

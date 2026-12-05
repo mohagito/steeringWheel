@@ -5,6 +5,7 @@ import { db } from "../firebase";
 import { Reference, User } from "../types";
 import { CustomReferenceSelect } from "./CustomReferenceSelect";
 import { executeProtectedStockOperation, assertInvoiceNumberNotDuplicate } from "../services/protectionLayer";
+import { validateOperatorBoxScanQuantity } from "../utils/boxScanLimits";
 
 interface IncomingItem {
   id: string;
@@ -87,6 +88,20 @@ export default function IncomingReceiptModal({
     if (validItems.length === 0) {
       setFeedback({ type: "error", message: "Please enter at least one valid reference and quantity." });
       return;
+    }
+
+    // Enforce per-reference single-box scan maximum for operators
+    for (const item of validItems) {
+      const limitCheck = validateOperatorBoxScanQuantity(item.reference, item.quantity, currentUser.role);
+      if (!limitCheck.allowed) {
+        setFeedback({
+          type: "error",
+          message:
+            limitCheck.error ||
+            `Maximum box quantity for ${item.reference} is ${limitCheck.maxQty} PCS per box. Please enter box by box.`
+        });
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -286,7 +301,7 @@ export default function IncomingReceiptModal({
                         : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                     }`}
                   >
-                    <span>NORMAL STOCK</span>
+                    <span>NORMAL S2</span>
                     <span className="text-[9px] font-normal text-slate-500 mt-0.5">Regular WIP</span>
                   </button>
                   <button
@@ -298,8 +313,8 @@ export default function IncomingReceiptModal({
                         : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                     }`}
                   >
-                    <span>DISASSEMBLY STOCK</span>
-                    <span className="text-[9px] font-normal text-slate-500 mt-0.5">Recovered WIP</span>
+                    <span>UNWRAPPED S2</span>
+                    <span className="text-[9px] font-normal text-slate-500 mt-0.5">Returned / Unwrapped WIP</span>
                   </button>
                 </div>
               </div>

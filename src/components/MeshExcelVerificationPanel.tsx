@@ -14,7 +14,8 @@ import {
   Upload,
   RefreshCw,
   Check,
-  Lock
+  Lock,
+  Pencil
 } from "lucide-react";
 import Swal from "sweetalert2";
 import {
@@ -28,8 +29,12 @@ import {
   fetchManagerExpectedInvoice,
   computeMeshExcelComparison,
   reviewMeshExcelVerification,
-  recoverPartialMeshExcelStockPosting
+  recoverPartialMeshExcelStockPosting,
+  editPendingMeshExcelReferenceQuantity,
+  editPostedMeshExcelReferenceQuantity,
+  approveAndPostMeshExcelInvoice
 } from "../services/meshExcelWorkflowService";
+import { escapeHtml } from "../utils/meshVerificationReportUtils";
 import { formatSystemDate, formatSystemTime } from "../utils/timeUtils";
 
 interface MeshExcelVerificationPanelProps {
@@ -46,51 +51,51 @@ const STATUS_META: Record<
   { label: string; badgeClass: string }
 > = {
   draft: {
-    label: "DRAFT",
+    label: "Pending",
     badgeClass: "bg-slate-100 text-slate-700 border-slate-200"
   },
   awaiting_confirmation: {
-    label: "AWAITING CONFIRMATION",
+    label: "Pending",
     badgeClass: "bg-slate-100 text-slate-700 border-slate-200"
   },
   pending_operator: {
-    label: "PENDING OPERATOR",
-    badgeClass: "bg-amber-50 text-amber-800 border-amber-200"
+    label: "Pending",
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200"
   },
   operator_scanning: {
-    label: "OPERATOR SCANNING",
+    label: "Pending",
     badgeClass: "bg-sky-50 text-sky-800 border-sky-200"
   },
   operator_submitted: {
-    label: "OPERATOR SUBMITTED",
+    label: "Verified",
     badgeClass: "bg-blue-50 text-blue-800 border-blue-200"
   },
   operator_approved: {
-    label: "OPERATOR APPROVED",
+    label: "Approved",
     badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200"
   },
   stock_posting: {
-    label: "STOCK POSTING",
-    badgeClass: "bg-indigo-50 text-indigo-800 border-indigo-200"
+    label: "Needs Recovery",
+    badgeClass: "bg-rose-50 text-rose-800 border-rose-300"
   },
   stock_posted: {
-    label: "STOCK 1 POSTED",
+    label: "Approved",
     badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200"
   },
   needs_review: {
-    label: "PARTIAL FAILURE / RECOVERY",
+    label: "Needs Recovery",
     badgeClass: "bg-rose-50 text-rose-800 border-rose-300"
   },
   recount_requested: {
-    label: "RECOUNT REQUESTED",
-    badgeClass: "bg-orange-50 text-orange-800 border-orange-200"
+    label: "Pending",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200"
   },
   approved: {
-    label: "STOCK 1 POSTED",
+    label: "Approved",
     badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200"
   },
   rejected: {
-    label: "REJECTED",
+    label: "Rejected",
     badgeClass: "bg-rose-50 text-rose-800 border-rose-200"
   }
 };
@@ -113,6 +118,8 @@ export default function MeshExcelVerificationPanel({
   const [decisionComment, setDecisionComment] = useState("");
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [recoveringPartial, setRecoveringPartial] = useState(false);
+  const [editingRefCode, setEditingRefCode] = useState<string | null>(null);
+  const [approvingPending, setApprovingPending] = useState(false);
 
   const isManagerOrSupervisor =
     currentUser.role === "admin" || currentUser.role === "supervisor";
@@ -252,6 +259,142 @@ export default function MeshExcelVerificationPanel({
       });
     } finally {
       setRecoveringPartial(false);
+    }
+  };
+
+  const handleEditComparisonLine = async (referenceCode: string, expectedQty: number, currentEffectiveQty: number) => {
+    if (!selectedInvoice || !isManagerOrSupervisor || selectedInvoice.status === "rejected") return;
+    const isPosted = Boolean(
+      selectedInvoice.stockPosted ||
+      selectedInvoice.status === "stock_posted" ||
+      selectedInvoice.status === "approved"
+    );
+    const isPendingApproval = !isPosted && selectedInvoice.status === "operator_submitted";
+    if (!isPosted && !isPendingApproval) return;
+
+    const liveRef = references.find((r) => r.code.trim().toUpperCase() === referenceCode.toUpperCase());
+    const currentStock1 = liveRef ? Number(liveRef.stock1) || 0 : null;
+    const safeRef = escapeHtml(referenceCode);
+    const safeInv = escapeHtml(selectedInvoice.invoiceNumber);
+
+    const { value: formValues } = await Swal.fire({
+      title: `Edit ${safeRef} (${safeInv})`,
+      html: `
+        <div style="text-align:left;font-size:12px;color:#334155;line-height:1.5;font-family:monospace;">
+          <div style="padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:12px;">
+            <div><strong>Reference:</strong> ${safeRef}</div>
+            <div><strong>Excel Expected:</strong> ${expectedQty.toLocaleString()} PCS</div>
+            <div><strong>Current Qty:</strong> <span style="color:#047857;font-weight:700;">${currentEffectiveQty.toLocaleString()} PCS</span></div>
+            ${currentStock1 !== null ? `<div><strong>Live Stock 1:</strong> ${currentStock1.toLocaleString()} PCS</div>` : ""}
+          </div>
+          <label style="display:block;font-weight:700;margin-bottom:4px;font-size:11px;">Corrected Quantity (PCS)</label>
+          <input id="swal-panel-edit-qty" type="number" min="0" step="1" value="${currentEffectiveQty}"
+            style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;font-weight:700;margin-bottom:10px;box-sizing:border-box;" />
+          <label style="display:block;font-weight:700;margin-bottom:4px;font-size:11px;">Reason for Modification *</label>
+          <input id="swal-panel-edit-reason" type="text" placeholder="e.g. Corrected scan count after physical verification"
+            style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;box-sizing:border-box;" />
+        </div>
+      `,
+      focusConfirm: false,
+      showCancelButton: true,
+      confirmButtonColor: "#d97706",
+      confirmButtonText: isPosted ? "Save & Adjust Stock 1" : "Save Correction",
+      preConfirm: () => {
+        const qtyEl = document.getElementById("swal-panel-edit-qty") as HTMLInputElement | null;
+        const reasonEl = document.getElementById("swal-panel-edit-reason") as HTMLInputElement | null;
+        const rawQty = qtyEl ? qtyEl.value.trim() : "";
+        const parsedQty = Number(rawQty);
+        const reason = reasonEl ? reasonEl.value.trim() : "";
+        if (rawQty === "" || !Number.isInteger(parsedQty) || parsedQty < 0) {
+          Swal.showValidationMessage("Enter a valid whole number (0 or greater).");
+          return false;
+        }
+        if (parsedQty === currentEffectiveQty) {
+          Swal.showValidationMessage(`Quantity is already ${currentEffectiveQty.toLocaleString()} PCS.`);
+          return false;
+        }
+        if (!reason) {
+          Swal.showValidationMessage("Please enter a reason for modifying this invoice after scanning.");
+          return false;
+        }
+        return { newQuantity: parsedQty, reason };
+      }
+    });
+
+    if (!formValues) return;
+
+    const requestId = `panel-edit-${selectedInvoice.id}-${referenceCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setEditingRefCode(referenceCode);
+    try {
+      if (isPosted) {
+        const res = await editPostedMeshExcelReferenceQuantity({
+          invoiceId: selectedInvoice.id,
+          reference: referenceCode,
+          newQuantity: formValues.newQuantity,
+          reason: formValues.reason,
+          actingUser: currentUser,
+          requestId
+        });
+        Swal.fire({
+          icon: "success",
+          title: "Invoice & Stock 1 Updated",
+          text: `${referenceCode}: ${res.adjustment.oldQty} → ${res.adjustment.newQty} PCS. Stock 1: ${res.stock1Before} → ${res.stock1After} PCS. Marked "Modified After Scanning".`,
+          confirmButtonColor: "#059669"
+        });
+      } else {
+        const res = await editPendingMeshExcelReferenceQuantity({
+          invoiceId: selectedInvoice.id,
+          reference: referenceCode,
+          newQuantity: formValues.newQuantity,
+          reason: formValues.reason,
+          actingUser: currentUser,
+          requestId
+        });
+        Swal.fire({
+          icon: "success",
+          title: "Pending Invoice Corrected",
+          text: `${referenceCode}: ${res.adjustment.oldQty} → ${res.adjustment.newQty} PCS (0 Stock 1 posted until Manager approval). Marked "Modified After Scanning".`,
+          confirmButtonColor: "#059669"
+        });
+      }
+      const freshPriv = await fetchManagerExpectedInvoice(selectedInvoice.id, currentUser);
+      if (freshPriv) setPrivateDoc(freshPriv);
+    } catch (err: any) {
+      Swal.fire({
+        icon: "error",
+        title: "Modification Blocked",
+        text: err?.message || "Could not update invoice quantity."
+      });
+    } finally {
+      setEditingRefCode(null);
+    }
+  };
+
+  const handleApproveSubmittedInvoice = async () => {
+    if (!selectedInvoice || selectedInvoice.status !== "operator_submitted" || selectedInvoice.stockPosted) return;
+    setApprovingPending(true);
+    try {
+      const result = await approveAndPostMeshExcelInvoice({
+        invoiceId: selectedInvoice.id,
+        actingUser: currentUser,
+        comment: decisionComment.trim() || "Manager approved final quantities after scanning"
+      });
+      setPrivateDoc(result.privateInvoice);
+      setDecisionComment("");
+      Swal.fire({
+        icon: "success",
+        title: "Invoice Approved & Stock 1 Posted",
+        text: `Posted final approved total of +${result.approvedTotalQuantity.toLocaleString()} PCS to Stock 1.`,
+        confirmButtonColor: "#059669"
+      });
+    } catch (err: any) {
+      Swal.fire({
+        icon: "error",
+        title: "Approval Blocked",
+        text: err?.message || "Could not approve and post this invoice."
+      });
+    } finally {
+      setApprovingPending(false);
     }
   };
 
@@ -476,6 +619,11 @@ export default function MeshExcelVerificationPanel({
                         >
                           {meta.label}
                         </span>
+                        {inv.modifiedAfterScanning && (
+                          <div className="text-[10px] font-bold text-amber-700">
+                            Modified After Scanning
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         {inv.latestVerification ? (
@@ -545,6 +693,12 @@ export default function MeshExcelVerificationPanel({
                   ) : (
                     <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-mono font-bold">
                       STOCK 1 PENDING (0 ADDED)
+                    </span>
+                  )}
+                  {selectedInvoice.modifiedAfterScanning && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400/50 text-amber-200 text-[10px] font-mono font-bold inline-flex items-center gap-1">
+                      <Pencil className="w-3 h-3" />
+                      Modified After Scanning
                     </span>
                   )}
                 </div>
@@ -776,16 +930,34 @@ export default function MeshExcelVerificationPanel({
                               {selectedInvoice.stockPosted && (
                                 <th className="py-2.5 px-3 text-right bg-emerald-50/70">Posted to S1</th>
                               )}
+                              {isManagerOrSupervisor &&
+                                (selectedInvoice.stockPosted || selectedInvoice.status === "operator_submitted") && (
+                                  <th className="py-2.5 px-3 text-right">Edit</th>
+                                )}
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
                             {comparison.rows.map((row) => {
+                              const code = row.reference.trim().toUpperCase();
                               const postedRec = privateDoc?.postedReferences?.find(
-                                (p) => p.reference.toUpperCase() === row.reference.toUpperCase()
+                                (p) => p.reference.toUpperCase() === code
                               );
                               const savedApproved = privateDoc?.approvedLines?.find(
-                                (al) => al.reference.toUpperCase() === row.reference.toUpperCase()
+                                (al) => al.reference.toUpperCase() === code
                               );
+                              const adjustedVal = selectedInvoice.adjustedReferenceTotals?.[code];
+                              const hasAdjusted = typeof adjustedVal === "number";
+                              const effectiveQty = hasAdjusted
+                                ? adjustedVal
+                                : selectedInvoice.stockPosted
+                                ? postedRec?.addedQty ?? savedApproved?.approvedQty ?? row.verifiedQty
+                                : row.verifiedQty;
+                              const effectiveDiff = effectiveQty - row.expectedQty;
+                              const canEditLine =
+                                isManagerOrSupervisor &&
+                                selectedInvoice.status !== "rejected" &&
+                                (selectedInvoice.stockPosted || selectedInvoice.status === "operator_submitted");
+
                               return (
                                 <tr
                                   key={row.reference}
@@ -803,19 +975,30 @@ export default function MeshExcelVerificationPanel({
                                     {row.expectedQty.toLocaleString()} PCS
                                   </td>
                                   <td className="py-2.5 px-3 text-right font-bold text-blue-800">
-                                    {activeAttempt ? `${row.verifiedQty.toLocaleString()} PCS` : "—"}
+                                    {activeAttempt ? (
+                                      <>
+                                        <div>{effectiveQty.toLocaleString()} PCS</div>
+                                        {hasAdjusted && (
+                                          <div className="text-[10px] font-normal text-amber-700">
+                                            Orig scan: {row.verifiedQty.toLocaleString()} PCS
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      "—"
+                                    )}
                                   </td>
                                   <td
                                     className={`py-2.5 px-3 text-right font-extrabold ${
                                       !activeAttempt
                                         ? "text-slate-400"
-                                        : row.difference === 0
+                                        : effectiveDiff === 0
                                         ? "text-emerald-700"
                                         : "text-rose-700"
                                     }`}
                                   >
                                     {activeAttempt
-                                      ? `${row.difference > 0 ? "+" : ""}${row.difference.toLocaleString()} PCS`
+                                      ? `${effectiveDiff > 0 ? "+" : ""}${effectiveDiff.toLocaleString()} PCS`
                                       : "—"}
                                   </td>
                                   <td className="py-2.5 px-3 text-center">
@@ -844,10 +1027,28 @@ export default function MeshExcelVerificationPanel({
                                         UNEXPECTED
                                       </span>
                                     )}
+                                    {hasAdjusted && (
+                                      <div className="text-[10px] font-bold text-amber-700 mt-0.5">
+                                        Modified After Scanning
+                                      </div>
+                                    )}
                                   </td>
                                   {selectedInvoice.stockPosted && (
                                     <td className="py-2.5 px-3 text-right font-bold text-emerald-700 bg-emerald-50/30">
-                                      +{(postedRec?.addedQty ?? savedApproved?.approvedQty ?? row.verifiedQty).toLocaleString()} PCS
+                                      +{effectiveQty.toLocaleString()} PCS
+                                    </td>
+                                  )}
+                                  {canEditLine && (
+                                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                      <button
+                                        type="button"
+                                        disabled={editingRefCode === code}
+                                        onClick={() => handleEditComparisonLine(code, row.expectedQty, effectiveQty)}
+                                        className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                        <span>{editingRefCode === code ? "..." : "Edit"}</span>
+                                      </button>
                                     </td>
                                   )}
                                 </tr>
@@ -878,6 +1079,20 @@ export default function MeshExcelVerificationPanel({
                           className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                         />
                         <div className="flex flex-wrap items-center gap-2.5">
+                          {selectedInvoice.status === "operator_submitted" && (
+                            <button
+                              type="button"
+                              disabled={approvingPending || submittingDecision}
+                              onClick={handleApproveSubmittedInvoice}
+                              id="mesh-excel-manager-approve-btn"
+                              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                            >
+                              <CheckCircle2 className="w-4 h-4" />
+                              <span>
+                                {approvingPending ? "Approving..." : "Approve & Post Final Quantities to Stock 1"}
+                              </span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={submittingDecision}
@@ -901,6 +1116,49 @@ export default function MeshExcelVerificationPanel({
                         </div>
                       </div>
                     )}
+
+                  {/* Manager Post-Scan Modification History */}
+                  {selectedInvoice.postScanAdjustments && selectedInvoice.postScanAdjustments.length > 0 && (
+                    <div className="p-4 bg-amber-50/50 border border-amber-200 rounded-xl space-y-2 text-xs font-mono">
+                      <div className="font-bold text-amber-900 uppercase">
+                        Modified After Scanning &mdash; Correction History ({selectedInvoice.postScanAdjustments.length})
+                      </div>
+                      <div className="divide-y divide-amber-200/70">
+                        {selectedInvoice.postScanAdjustments.map((adj) => (
+                          <div key={adj.id} className="py-2 flex flex-wrap items-start justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div>
+                                <strong>{adj.reference}</strong>:{" "}
+                                {typeof adj.originalScannedQty === "number" && (
+                                  <span className="text-slate-500">Orig {adj.originalScannedQty} &bull; </span>
+                                )}
+                                {adj.oldQty} &rarr;{" "}
+                                <strong className="text-amber-900">{adj.newQty} PCS</strong> (
+                                <span className={adj.delta < 0 ? "text-rose-700 font-bold" : "text-emerald-700 font-bold"}>
+                                  {adj.delta > 0 ? `+${adj.delta}` : adj.delta} PCS
+                                </span>
+                                )
+                              </div>
+                              <div className="font-sans text-slate-700">Reason: {adj.reason}</div>
+                            </div>
+                            <div className="text-right text-[11px] text-slate-500 space-y-0.5">
+                              <div className="text-slate-700 font-semibold">
+                                {adj.transactionId === "PENDING_APPROVAL"
+                                  ? "Pending Approval (0 stock change)"
+                                  : `Stock 1: ${adj.stock1Before} → ${adj.stock1After}`}
+                              </div>
+                              <div>
+                                {adj.modifiedBy} &bull; {formatSystemDate(adj.modifiedAt)} {formatSystemTime(adj.modifiedAt)}
+                                {adj.transactionId && adj.transactionId !== "PENDING_APPROVAL"
+                                  ? ` • Ref: ${adj.transactionId}`
+                                  : ""}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Immutable Audit Trail */}
                   <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3 text-xs">

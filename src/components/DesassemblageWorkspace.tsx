@@ -320,7 +320,7 @@ export default function DesassemblageWorkspace({
       Swal.fire({
         icon: "error",
         title: "Zero Quantity",
-        text: "Please specify positive disassembly quantities for your staged rows."
+        text: "Please specify positive Unwrapped S2 quantities for your staged rows."
       });
       return;
     }
@@ -328,8 +328,8 @@ export default function DesassemblageWorkspace({
     const confirmHtml = `
       <div style="text-align: left; font-family: monospace; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px; line-height: 1.6;">
         <p><strong>Total References:</strong> ${stagedRows.length} items</p>
-        <p><strong>Total Disassembly Quantity:</strong> <span style="color: #9333ea; font-weight: 800; font-size: 15px;">${totalStagedQty.toLocaleString()} PCS</span></p>
-        <p><strong>Stock Movement:</strong> <span style="color: #dc2626; font-weight: bold;">Deduct Stock 3 (Finished Goods)</span> &rarr; <span style="color: #9333ea; font-weight: bold;">Add to Stock 2 (Disassembly Stock)</span></p>
+        <p><strong>Total Unwrapped S2 Quantity:</strong> <span style="color: #9333ea; font-weight: 800; font-size: 15px;">${totalStagedQty.toLocaleString()} PCS</span></p>
+        <p><strong>Stock Movement:</strong> <span style="color: #dc2626; font-weight: bold;">Deduct Stock 3 (Finished Goods)</span> &rarr; <span style="color: #9333ea; font-weight: bold;">Add to Unwrapped S2</span></p>
         <p><strong>Effective Date:</strong> ${disassemblyDate}</p>
         ${insufficientRows.length > 0 ? `
           <div style="background: #fef2f2; border: 1px solid #fecaca; padding: 8px 10px; border-radius: 8px; margin-top: 10px;">
@@ -338,42 +338,53 @@ export default function DesassemblageWorkspace({
         ` : ""}
       </div>
       <p style="font-size: 12px; color: #475569; margin-top: 12px; text-align: left;">
-        Clicking confirm will atomically transfer ${totalStagedQty.toLocaleString()} PCS from Finished Goods (S3) into Production Disassembly Stock (S2 Disassembly).
+        Clicking confirm will atomically transfer ${totalStagedQty.toLocaleString()} PCS from Finished Goods (S3) into Unwrapped S2 (leaving Normal S2 unchanged).
       </p>
     `;
 
     const result = await Swal.fire({
-      title: "Validate Desassemblage (S3 → S2)",
+      title: "Validate Unwrapped S2 (S3 → Unwrapped S2)",
       html: confirmHtml,
       icon: "warning",
       showCancelButton: true,
-      confirmButtonText: "Confirm (S3 → S2 Disassembly)",
+      confirmButtonText: "Confirm (S3 → Unwrapped S2)",
       confirmButtonColor: "#9333ea",
       cancelButtonText: "Cancel"
     });
 
     if (!result.isConfirmed) return;
 
+    const invalidRow = stagedRows.find((r) => !Number.isFinite(Number(r.quantity)) || Number(r.quantity) <= 0);
+    if (invalidRow) {
+      await Swal.fire({
+        icon: "error",
+        title: "Invalid Quantity",
+        text: `Reference "${invalidRow.reference}" has an invalid quantity (${invalidRow.quantity}). All Unwrapped S2 quantities must be greater than 0.`,
+        confirmButtonColor: "#dc2626"
+      });
+      return;
+    }
+
     setIsValidating(true);
     try {
       const payload = stagedRows.map((r) => ({
         date: disassemblyDate,
         reference: r.reference,
-        quantity: r.quantity,
+        quantity: Number(r.quantity),
         description: r.description,
-        notes: disassemblyNote ? `Disassembly: ${disassemblyNote}` : "Disassembly S3 -> S2"
+        notes: disassemblyNote ? `Unwrapped S2: ${disassemblyNote}` : "Unwrapped S2 (S3 -> Unwrapped S2)"
       }));
 
       await onValidateDisassembly(payload);
 
       await Swal.fire({
         icon: "success",
-        title: "Desassemblage Completed!",
+        title: "Unwrapped S2 Completed!",
         html: `
           <div style="font-family: monospace; font-size: 13px; text-align: left; padding: 12px; background: #faf5ff; border-radius: 8px; border: 1px solid #e9d5ff; line-height: 1.6;">
             <p><strong>Processed References:</strong> ${stagedRows.length} items</p>
             <p><strong>Deducted from Stock 3:</strong> <span style="color: #dc2626; font-weight: bold;">-${totalStagedQty.toLocaleString()} PCS</span></p>
-            <p><strong>Added to Stock 2 Disassembly:</strong> <span style="color: #9333ea; font-weight: bold;">+${totalStagedQty.toLocaleString()} PCS</span></p>
+            <p><strong>Added to Unwrapped S2:</strong> <span style="color: #9333ea; font-weight: bold;">+${totalStagedQty.toLocaleString()} PCS</span></p>
             <p><strong>Status:</strong> Committed to Inventory & Recorded in History</p>
           </div>
         `,
@@ -384,11 +395,11 @@ export default function DesassemblageWorkspace({
       setSourceName("");
       setDisassemblyNote("");
     } catch (err: any) {
-      console.error("Disassembly validation failed:", err);
+      console.error("Unwrapped S2 validation failed:", err);
       Swal.fire({
         icon: "error",
         title: "Validation Failed",
-        text: err?.message || "Failed to commit disassembly transfer."
+        text: err?.message || "Failed to commit Unwrapped S2 transfer."
       });
     } finally {
       setIsValidating(false);
@@ -447,13 +458,13 @@ export default function DesassemblageWorkspace({
     if (!onDeleteBatch) return;
 
     const res = await Swal.fire({
-      title: "Revert Disassembly Batch?",
+      title: "Revert Unwrapped S2 Batch?",
       html: `
         <div style="font-family: monospace; font-size: 13px; text-align: left; background: #fff1f2; padding: 12px; border-radius: 8px; border: 1px solid #fecdd3;">
           <p><strong>Batch:</strong> ${batch.id}</p>
           <p><strong>Date:</strong> ${batch.date}</p>
           <p><strong>Total Quantity:</strong> ${batch.totalQty.toLocaleString()} PCS across ${batch.uniqueReferencesCount} references</p>
-          <p style="color: #e11d48; margin-top: 8px;">⚠️ This will restore ${batch.totalQty} PCS back to Stock 3 and deduct them from Stock 2 Disassembly.</p>
+          <p style="color: #e11d48; margin-top: 8px;">⚠️ This will restore ${batch.totalQty} PCS back to Stock 3 and deduct them from Unwrapped S2.</p>
         </div>
       `,
       icon: "warning",
@@ -493,8 +504,8 @@ export default function DesassemblageWorkspace({
 
     const worksheet = XLSX.utils.json_to_sheet(rows);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Desassemblage_History");
-    XLSX.writeFile(workbook, `Desassemblage_Report_${getMoroccoTodayDateString()}.xlsx`);
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Unwrapped_S2_History");
+    XLSX.writeFile(workbook, `Unwrapped_S2_Report_${getMoroccoTodayDateString()}.xlsx`);
   };
 
   return (
@@ -510,10 +521,10 @@ export default function DesassemblageWorkspace({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight font-sans">
-                  Désassemblage (S3 → S2)
+                  Unwrapped S2 (S3 → Unwrapped S2)
                 </h2>
                 <span className="px-2 py-0.5 rounded-lg bg-purple-100 text-purple-800 text-[10px] font-mono font-bold uppercase">
-                  Disassembly Stock
+                  Unwrapped S2
                 </span>
               </div>
             </div>
@@ -546,7 +557,7 @@ export default function DesassemblageWorkspace({
               }`}
             >
               <History className="w-3.5 h-3.5 text-purple-600" />
-              <span>Disassembly History</span>
+              <span>Unwrapped S2 History</span>
               <span className="px-1.5 py-0.2 bg-slate-200 text-slate-700 rounded-full text-[10px]">
                 {disassemblies.length}
               </span>
@@ -674,7 +685,7 @@ export default function DesassemblageWorkspace({
                   </div>
                   <div className="flex items-center gap-4 text-slate-700">
                     <div>
-                      Total to Disassemble: <strong className="text-purple-900 text-sm font-black">{totalStagedQty.toLocaleString()} PCS</strong>
+                      Total to Unwrap: <strong className="text-purple-900 text-sm font-black">{totalStagedQty.toLocaleString()} PCS</strong>
                     </div>
                   </div>
                 </div>
@@ -687,9 +698,9 @@ export default function DesassemblageWorkspace({
                         <th className="py-3 px-4">Reference Code</th>
                         <th className="py-3 px-4">Description</th>
                         <th className="py-3 px-4 text-right">Available S3</th>
-                        <th className="py-3 px-4 text-center">Disassembly Qty (S3 → S2)</th>
+                        <th className="py-3 px-4 text-center">Unwrapped Qty (S3 → Unwrapped S2)</th>
                         <th className="py-3 px-4 text-right">Remaining S3</th>
-                        <th className="py-3 px-4 text-right">Target S2 Disassembly</th>
+                        <th className="py-3 px-4 text-right">Target Unwrapped S2</th>
                         <th className="py-3 px-4 text-center">Action</th>
                       </tr>
                     </thead>
@@ -777,7 +788,7 @@ export default function DesassemblageWorkspace({
                       className="w-full sm:w-auto px-6 py-3 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white font-mono font-bold text-xs rounded-2xl shadow-lg shadow-purple-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
                       <Hammer className="w-4 h-4" />
-                      <span>{isValidating ? "Validating & Moving Stock..." : `Validate Desassemblage (${totalStagedQty.toLocaleString()} PCS)`}</span>
+                      <span>{isValidating ? "Validating & Moving Stock..." : `Validate Unwrapped S2 (${totalStagedQty.toLocaleString()} PCS)`}</span>
                     </button>
                   </div>
                 </div>
@@ -788,7 +799,7 @@ export default function DesassemblageWorkspace({
       )}
 
       {/* ========================================================= */}
-      {/* TAB 2: DISASSEMBLY HISTORY                                 */}
+      {/* TAB 2: UNWRAPPED S2 HISTORY                                */}
       {/* ========================================================= */}
       {activeTab === "history" && (
         <div className="space-y-6">
@@ -797,10 +808,10 @@ export default function DesassemblageWorkspace({
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
                   <History className="w-5 h-5 text-purple-600" />
-                  <span>Désassemblage History Log</span>
+                  <span>Unwrapped S2 History Log</span>
                 </h3>
                 <p className="text-xs text-slate-400 font-mono mt-0.5">
-                  Audit trail of all previous S3 → S2 Disassembly operations.
+                  Audit trail of all previous S3 → Unwrapped S2 operations.
                 </p>
               </div>
 
@@ -902,7 +913,7 @@ export default function DesassemblageWorkspace({
                             <tr className="text-[10px] uppercase font-mono font-bold text-slate-400 border-b border-slate-100">
                               <th className="pb-2 px-3">Reference Code</th>
                               <th className="pb-2 px-3">Description</th>
-                              <th className="pb-2 px-3 text-right">Disassembled Qty</th>
+                              <th className="pb-2 px-3 text-right">Unwrapped S2 Qty</th>
                               <th className="pb-2 px-3">Operator</th>
                               <th className="pb-2 px-3">Timestamp</th>
                             </tr>
@@ -933,7 +944,7 @@ export default function DesassemblageWorkspace({
 
               {filteredBatches.length === 0 && (
                 <div className="py-12 text-center text-slate-400 font-mono text-xs">
-                  No disassembly operations recorded yet.
+                  No Unwrapped S2 operations recorded yet.
                 </div>
               )}
             </div>
@@ -947,7 +958,7 @@ export default function DesassemblageWorkspace({
           <div className="bg-white border border-slate-100 rounded-3xl shadow-2xl max-w-lg w-full p-6 animate-fadeIn">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
               <h3 className="text-base font-extrabold text-slate-900">
-                Paste Desassemblage Sheet Data
+                Paste Unwrapped S2 Sheet Data
               </h3>
               <button
                 onClick={() => setPasteModalOpen(false)}
@@ -992,7 +1003,7 @@ export default function DesassemblageWorkspace({
           <div className="bg-white border border-slate-100 rounded-3xl shadow-2xl max-w-md w-full p-6 animate-fadeIn">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
               <h3 className="text-base font-extrabold text-slate-900">
-                Add Disassembly Reference
+                Add Unwrapped S2 Reference
               </h3>
               <button
                 onClick={() => setManualModalOpen(false)}
@@ -1016,7 +1027,7 @@ export default function DesassemblageWorkspace({
               </div>
               <div>
                 <label className="block text-slate-700 font-bold mb-1">
-                  Quantity to Disassemble (PCS) <span className="text-rose-500">*</span>
+                  Quantity to Unwrap (S3 → Unwrapped S2) (PCS) <span className="text-rose-500">*</span>
                 </label>
                 <input
                   type="number"

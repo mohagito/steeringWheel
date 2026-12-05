@@ -27,9 +27,22 @@ import {
   Reference,
   MeshInventoryAdjustment,
   MeshPhysicalInventoryParams,
-  MeshExcelInvoicePublic
+  MeshExcelInvoicePublic,
+  User
 } from "../types";
 import { getISOWeekCode } from "../utils/timeUtils";
+import {
+  executeReturnS3ToUnwrappedS2Core,
+  ExecuteReturnS3Params,
+  ExecuteReturnS3Result,
+  RETURN_S3_MOVEMENT_TYPE,
+  RETURN_S3_STOCK_FLOW,
+  ReturnS3StoreAdapter
+} from "./returnS3ToUnwrappedS2";
+import {
+  editReceivingInvoiceAfterScan,
+  ReceivingInvoiceStoreAdapter
+} from "./receivingInvoiceCorrection";
 
 // In-Memory Idempotency / Duplicate Prevention Cache (Window: 10 seconds)
 const duplicateGuardCache = new Map<string, { timestamp: number; result: any }>();
@@ -76,7 +89,7 @@ export function validateReferenceCode(code: any, fieldName = "reference"): { val
   if (clean.length < 2 || clean.length > 60) {
     return { valid: false, error: `${fieldName} code must be between 2 and 60 characters (got: "${clean}").`, cleanCode: clean };
   }
-  if (!/^[a-zA-Z0-9_\-\.\/ ]+$/.test(clean)) {
+  if (clean.includes("..") || clean.includes("/") || clean.includes("\\") || !/^[a-zA-Z0-9_\-\. ]+$/.test(clean)) {
     return { valid: false, error: `${fieldName} code "${clean}" contains invalid characters.`, cleanCode: clean };
   }
   return { valid: true, cleanCode: clean };
@@ -182,6 +195,20 @@ export function assertCanManageUser(
     logProtectionIncident({
       eventType: "ROLE_MODIFICATION_BLOCKED",
       attemptedOperation: "SELF_ROLE_MODIFICATION",
+      reason: err,
+      operator: actingUser.fullName,
+      source: "DefensiveSecurityLayer",
+      payloadSummary: JSON.stringify({ targetUserId, attemptedRole: updatedFields.role })
+    });
+    throw new Error(err);
+  }
+
+  // Supervisor-to-Admin privilege escalation defense
+  if (actingUser.role !== "admin" && updatedFields && updatedFields.role === "admin") {
+    const err = "SECURITY_VIOLATION: Only Administrators may assign the admin role.";
+    logProtectionIncident({
+      eventType: "ROLE_MODIFICATION_BLOCKED",
+      attemptedOperation: "ADMIN_ROLE_ESCALATION",
       reason: err,
       operator: actingUser.fullName,
       source: "DefensiveSecurityLayer",
@@ -462,7 +489,16 @@ export async function executeProtectedStockOperation(
         if (execResult && execResult.stockChanges) {
           for (const change of execResult.stockChanges) {
             const code = change.referenceCode.trim().toUpperCase();
-            if (change.newStock1 < 0 || change.newStock2 < 0 || change.newStock3 < 0) {
+            const isTargetRef = code === targetRefCode;
+            const prevS1 = isTargetRef ? currentRefData.stock1 : 0;
+            const prevS2 = isTargetRef ? currentRefData.stock2 : 0;
+            const prevS3 = isTargetRef ? currentRefData.stock3 : 0;
+
+            const s1Violated = change.newStock1 < 0 && (!isTargetRef || change.newStock1 < prevS1);
+            const s2Violated = change.newStock2 < 0 && (!isTargetRef || change.newStock2 < prevS2);
+            const s3Violated = change.newStock3 < 0 && (!isTargetRef || change.newStock3 < prevS3);
+
+            if (s1Violated || s2Violated || s3Violated) {
               if (
                 allowNegativeStock || 
                 operationType === "DELIVERY" || 
@@ -472,14 +508,14 @@ export async function executeProtectedStockOperation(
               ) {
                 // Negative stock allowed (e.g. customer deliveries, scrap)
               } else if (clampToZeroOnNegative) {
-                if (change.newStock1 < 0) change.newStock1 = 0;
-                if (change.newStock2 < 0) change.newStock2 = 0;
-                if (change.newStock3 < 0) change.newStock3 = 0;
+                if (s1Violated) change.newStock1 = 0;
+                if (s2Violated) change.newStock2 = 0;
+                if (s3Violated) change.newStock3 = 0;
               } else {
                 const negStockDetails = [];
-                if (change.newStock1 < 0) negStockDetails.push(`Stock 1 would be ${change.newStock1}`);
-                if (change.newStock2 < 0) negStockDetails.push(`Stock 2 would be ${change.newStock2}`);
-                if (change.newStock3 < 0) negStockDetails.push(`Stock 3 would be ${change.newStock3}`);
+                if (s1Violated) negStockDetails.push(`Stock 1 would be ${change.newStock1} (available: ${prevS1})`);
+                if (s2Violated) negStockDetails.push(`Stock 2 would be ${change.newStock2} (available: ${prevS2})`);
+                if (s3Violated) negStockDetails.push(`Stock 3 would be ${change.newStock3} (available: ${prevS3})`);
                 throw new Error(`PROTECTION_NEGATIVE_STOCK:Insufficient stock for Reference "${code}". ${negStockDetails.join(", ")}.`);
               }
             }
@@ -617,25 +653,36 @@ export async function executeProtectedStockOperation(
           s2NormalAfter: number;
           s2DisassemblyAfter: number;
           s3After: number;
+          s1Overridden: boolean;
+          s2Overridden: boolean;
+          s3Overridden: boolean;
         }
       > = {};
 
       for (const code of uniqueRefCodes) {
         const refInfo = refSnapMap[code];
         const disBefore = typeof refInfo.data.stock2Disassembly === "number" ? refInfo.data.stock2Disassembly : 0;
-        const normBefore = typeof refInfo.data.stock2Normal === "number" ? refInfo.data.stock2Normal : (refInfo.data.stock2 || 0) - disBefore;
+        const s2TotalBefore = refInfo.data.stock2;
+        const normBefore =
+          typeof refInfo.data.stock2Normal === "number" &&
+          refInfo.data.stock2Normal + disBefore === s2TotalBefore
+            ? refInfo.data.stock2Normal
+            : s2TotalBefore - disBefore;
 
         accumulatedChanges[code] = {
           s1Before: refInfo.data.stock1,
-          s2Before: refInfo.data.stock2,
-          s2NormalBefore: Math.max(0, normBefore),
-          s2DisassemblyBefore: Math.max(0, disBefore),
+          s2Before: s2TotalBefore,
+          s2NormalBefore: normBefore,
+          s2DisassemblyBefore: disBefore,
           s3Before: refInfo.data.stock3,
           s1After: refInfo.data.stock1,
-          s2After: refInfo.data.stock2,
-          s2NormalAfter: Math.max(0, normBefore),
-          s2DisassemblyAfter: Math.max(0, disBefore),
-          s3After: refInfo.data.stock3
+          s2After: s2TotalBefore,
+          s2NormalAfter: normBefore,
+          s2DisassemblyAfter: disBefore,
+          s3After: refInfo.data.stock3,
+          s1Overridden: false,
+          s2Overridden: false,
+          s3Overridden: false
         };
       }
 
@@ -644,19 +691,30 @@ export async function executeProtectedStockOperation(
         const cur = accumulatedChanges[code];
 
         if (d.isDirectOverride) {
-          if (d.targetStock1 !== undefined) cur.s1After = d.targetStock1;
+          if (d.targetStock1 !== undefined) {
+            cur.s1After = d.targetStock1;
+            cur.s1Overridden = true;
+          }
           if (d.targetStock2 !== undefined) {
             cur.s2After = d.targetStock2;
+            cur.s2Overridden = true;
             if (d.targetStock2Normal !== undefined) cur.s2NormalAfter = d.targetStock2Normal;
             if (d.targetStock2Disassembly !== undefined) cur.s2DisassemblyAfter = d.targetStock2Disassembly;
+            if (d.targetStock2Normal === undefined && d.targetStock2Disassembly === undefined) {
+              cur.s2NormalAfter = d.targetStock2 - cur.s2DisassemblyAfter;
+            }
           }
-          if (d.targetStock3 !== undefined) cur.s3After = d.targetStock3;
+          if (d.targetStock3 !== undefined) {
+            cur.s3After = d.targetStock3;
+            cur.s3Overridden = true;
+          }
         } else {
           if (d.delta1 !== undefined) cur.s1After += d.delta1;
           if (d.delta2 !== undefined) {
             if (d.delta2Subtype === "disassembly") {
               cur.s2DisassemblyAfter += d.delta2;
               if (
+                d.delta2 < 0 &&
                 cur.s2DisassemblyAfter < 0 && 
                 !allowNegativeStock && 
                 !clampToZeroOnNegative &&
@@ -667,10 +725,11 @@ export async function executeProtectedStockOperation(
               ) {
                 throw new Error(`PROTECTION_NEGATIVE_STOCK:Insufficient Disassembly Stock 2 for Reference "${code}". Available: ${cur.s2DisassemblyBefore} pcs, requested: ${Math.abs(d.delta2)} pcs.`);
               }
-              if (cur.s2DisassemblyAfter < 0 && clampToZeroOnNegative) cur.s2DisassemblyAfter = 0;
+              if (d.delta2 < 0 && cur.s2DisassemblyAfter < 0 && clampToZeroOnNegative) cur.s2DisassemblyAfter = 0;
             } else {
               cur.s2NormalAfter += d.delta2;
               if (
+                d.delta2 < 0 &&
                 cur.s2NormalAfter < 0 && 
                 !allowNegativeStock && 
                 !clampToZeroOnNegative &&
@@ -681,7 +740,7 @@ export async function executeProtectedStockOperation(
               ) {
                 throw new Error(`PROTECTION_NEGATIVE_STOCK:Insufficient Normal Stock 2 for Reference "${code}". Available: ${cur.s2NormalBefore} pcs, requested: ${Math.abs(d.delta2)} pcs.`);
               }
-              if (cur.s2NormalAfter < 0 && clampToZeroOnNegative) cur.s2NormalAfter = 0;
+              if (d.delta2 < 0 && cur.s2NormalAfter < 0 && clampToZeroOnNegative) cur.s2NormalAfter = 0;
             }
             cur.s2After = cur.s2NormalAfter + cur.s2DisassemblyAfter;
           }
@@ -689,7 +748,9 @@ export async function executeProtectedStockOperation(
         }
       }
 
-      // Step C: Strict Non-Negative Stock Validation (Bypassed for Deliveries and Scrap to allow negative stock)
+      // Step C: Strict Non-Negative Stock Validation
+      // Only enforces non-negative checks on buckets actually decreased or directly overridden by THIS operation
+      // (so pre-existing negative balances in unrelated buckets — e.g. Stock 3 = -3 from a delivery — never block S1->S2 Pegadas or replenishments).
       if (
         !allowNegativeStock && 
         operationType !== "DELIVERY" && 
@@ -699,16 +760,25 @@ export async function executeProtectedStockOperation(
       ) {
         for (const code of uniqueRefCodes) {
           const cur = accumulatedChanges[code];
-          if (cur.s1After < 0 || cur.s2After < 0 || cur.s3After < 0) {
+          const s1Violated = cur.s1After < 0 && (cur.s1After < cur.s1Before || cur.s1Overridden);
+          const s2Violated = cur.s2After < 0 && (cur.s2After < cur.s2Before || cur.s2Overridden);
+          const s3Violated = cur.s3After < 0 && (cur.s3After < cur.s3Before || cur.s3Overridden);
+
+          if (s1Violated || s2Violated || s3Violated) {
             if (clampToZeroOnNegative) {
-              if (cur.s1After < 0) cur.s1After = 0;
-              if (cur.s2After < 0) cur.s2After = 0;
-              if (cur.s3After < 0) cur.s3After = 0;
+              if (s1Violated) cur.s1After = 0;
+              if (s2Violated) {
+                cur.s2After = 0;
+                cur.s2NormalAfter = Math.max(0, cur.s2NormalAfter);
+                cur.s2DisassemblyAfter = Math.max(0, cur.s2DisassemblyAfter);
+                cur.s2After = cur.s2NormalAfter + cur.s2DisassemblyAfter;
+              }
+              if (s3Violated) cur.s3After = 0;
             } else {
               const negStockDetails = [];
-              if (cur.s1After < 0) negStockDetails.push(`Stock 1 would be ${cur.s1After} (available: ${cur.s1Before})`);
-              if (cur.s2After < 0) negStockDetails.push(`Stock 2 would be ${cur.s2After} (available: ${cur.s2Before})`);
-              if (cur.s3After < 0) negStockDetails.push(`Stock 3 would be ${cur.s3After} (available: ${cur.s3Before})`);
+              if (s1Violated) negStockDetails.push(`Stock 1 would be ${cur.s1After} (available: ${cur.s1Before})`);
+              if (s2Violated) negStockDetails.push(`Stock 2 would be ${cur.s2After} (available: ${cur.s2Before})`);
+              if (s3Violated) negStockDetails.push(`Stock 3 would be ${cur.s3After} (available: ${cur.s3Before})`);
 
               const rejectionReason = `Insufficient stock for Reference "${code}". ${negStockDetails.join(", ")}.`;
               throw new Error(`PROTECTION_NEGATIVE_STOCK:${rejectionReason}`);
@@ -784,8 +854,8 @@ export async function executeProtectedStockOperation(
     });
 
     // Record in idempotency cache
-    if (idempotencyKey) {
-      duplicateGuardCache.set(idempotencyKey, { timestamp: Date.now(), result });
+    if (effectiveDedupKey) {
+      duplicateGuardCache.set(effectiveDedupKey, { timestamp: Date.now(), result });
     }
 
     return { success: true, details: result };
@@ -1000,51 +1070,87 @@ export async function executeProtectedReturnS2toS1(
 }
 
 /**
- * 3b. Return from Stock 3 to Stock 1 (Atomically moves quantity from Stock 3 Finished Goods back to Stock 1 Raw)
+ * 3b. Return from Stock 3 to Unwrapped S2 (Atomically moves quantity from Stock 3 Finished Goods to Unwrapped S2 / stock2Disassembly)
+ *     - Decreases Stock 3 by returned quantity
+ *     - Increases Unwrapped S2 (stock2Disassembly) by returned quantity
+ *     - NEVER modifies Stock 1 or Normal S2 (stock2Normal)
+ *     - Preserves original reference, QR payload, operator identity and timestamp
+ */
+export async function executeProtectedReturnS3toUnwrappedS2(
+  params: ExecuteReturnS3Params,
+  customStore?: ReturnS3StoreAdapter
+): Promise<ExecuteReturnS3Result> {
+  const firestoreStore: ReturnS3StoreAdapter = customStore || {
+    runTransaction: async <T>(fn: (tx: any) => Promise<T>): Promise<T> => {
+      return runTransaction(db, async (transaction) => {
+        return fn({
+          get: async (collectionName: string, docId: string) => {
+            const snap = await transaction.get(doc(db, collectionName, docId));
+            return snap.exists() ? (snap.data() as Record<string, any>) : null;
+          },
+          set: (collectionName: string, docId: string, data: Record<string, any>, options?: { merge?: boolean }) => {
+            const targetRef = doc(db, collectionName, docId);
+            if (options?.merge) {
+              transaction.set(targetRef, cleanDocData(data), { merge: true });
+            } else {
+              transaction.set(targetRef, cleanDocData(data));
+            }
+          }
+        });
+      });
+    }
+  };
+
+  try {
+    return await executeReturnS3ToUnwrappedS2Core(params, firestoreStore);
+  } catch (err: any) {
+    const rawMsg = err?.message || String(err);
+    if (!customStore) {
+      if (rawMsg.startsWith("INSUFFICIENT_S3_STOCK:")) {
+        const cleanMsg = rawMsg.replace("INSUFFICIENT_S3_STOCK:", "").trim();
+        await logProtectionIncident({
+          eventType: "NEGATIVE_STOCK_BLOCKED",
+          attemptedOperation: "RETURN_S3_TO_UNWRAPPED_S2",
+          reason: cleanMsg,
+          operator: params.operatorName || "Unknown",
+          source: "executeProtectedReturnS3toUnwrappedS2"
+        });
+        throw new Error(cleanMsg);
+      }
+      if (rawMsg.startsWith("DUPLICATE_RETURN_BLOCKED:")) {
+        const cleanMsg = rawMsg.replace("DUPLICATE_RETURN_BLOCKED:", "").trim();
+        await logProtectionIncident({
+          eventType: "DUPLICATE_OPERATION_BLOCKED",
+          attemptedOperation: "RETURN_S3_TO_UNWRAPPED_S2",
+          reason: cleanMsg,
+          operator: params.operatorName || "Unknown",
+          source: "executeProtectedReturnS3toUnwrappedS2"
+        });
+        throw new Error(cleanMsg);
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Legacy compatibility alias — routes all S3 returns strictly to Unwrapped S2 (NEVER to Stock 1).
  */
 export async function executeProtectedReturnS3toS1(
   refCode: string,
   quantity: number,
   operatorName: string,
-  notes?: string
-) {
-  const qtyCheck = validateQuantity(quantity, `Return quantity for ${refCode}`);
-  if (!qtyCheck.valid) throw new Error(qtyCheck.error);
-
-  const cleanRef = refCode.trim().toUpperCase();
-  const qty = qtyCheck.value;
-  const timestamp = new Date().toISOString();
-
-  const deltas: ProtectedStockDelta[] = [
-    {
-      reference: cleanRef,
-      delta1: qty,
-      delta3: -qty
-    }
-  ];
-
-  const transId = `trans-ret-s3-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`;
-  const transactions: any[] = [
-    {
-      id: transId,
-      reference: cleanRef,
-      movementType: "RETURN S3->S1",
-      stock: "Stock 3 -> Stock 1",
-      quantity: qty,
-      expectedQty: qty,
-      actualQty: qty,
-      difference: 0,
-      operatorName,
-      timestamp,
-      notes: `Return from Stock 3 to Stock 1 (Not Touched). Qty: ${qty}${notes ? `. ${notes}` : ""}`
-    }
-  ];
-
-  await executeProtectedStockOperation({
-    operationType: "RETURN_S3_TO_S1",
-    deltas,
+  notes?: string,
+  options?: { rawQrCode?: string; requestId?: string; operatorRole?: ExecuteReturnS3Params["operatorRole"] }
+): Promise<ExecuteReturnS3Result> {
+  return executeProtectedReturnS3toUnwrappedS2({
+    reference: refCode,
+    quantity,
     operatorName,
-    transactions
+    operatorRole: options?.operatorRole,
+    rawQrCode: options?.rawQrCode,
+    notes,
+    requestId: options?.requestId
   });
 }
 
@@ -1568,11 +1674,7 @@ export async function executeProtectedDeleteProduction(
   const qty = prodData.quantity;
   const timestamp = new Date().toISOString();
 
-  const isDirectStock3 = Boolean(
-    (prodData.notes?.includes("DIRECT_STOCK_3") || prodData.notes?.includes("+Stock 3")) &&
-    !prodData.notes?.includes("Stock 2") &&
-    !prodData.notes?.includes("S2")
-  );
+  const isDirectStock3 = isDirectStock3Production(prodData);
 
   const deltas: ProtectedStockDelta[] = isDirectStock3
     ? [{ reference: refCode, delta3: -qty }]
@@ -1632,7 +1734,7 @@ export async function executeProtectedUpdateProduction(
   const newRef = updatedData.reference.trim().toUpperCase();
   const timestamp = new Date().toISOString();
 
-  const isDirectStock3 = oldProd.notes?.includes("Stock 3") || oldProd.id.startsWith("prod-val-") || oldProd.id.startsWith("prod-sheet-");
+  const isDirectStock3 = isDirectStock3Production(oldProd);
   const deltas: ProtectedStockDelta[] = [];
 
   if (oldRef === newRef) {
@@ -1766,10 +1868,7 @@ export async function executeProtectedUpdateProductionBatch(
       const oldDate = oldProd.date || "";
       const newDate = item.updatedData.date;
 
-      const isDirectStock3 =
-        oldProd.notes?.includes("Stock 3") ||
-        oldProd.id.startsWith("prod-val-") ||
-        oldProd.id.startsWith("prod-sheet-");
+      const isDirectStock3 = isDirectStock3Production(oldProd);
 
       if (oldRef === newRef) {
         const delta = newQty - oldQty;
@@ -1882,11 +1981,7 @@ export async function executeProtectedDeleteBatch(
     const p = productionsToRevert[idx];
     const refCode = p.reference.trim().toUpperCase();
     const qty = p.quantity;
-    const isDirectStock3 = Boolean(
-      (p.notes?.includes("DIRECT_STOCK_3") || p.notes?.includes("+Stock 3")) &&
-      !p.notes?.includes("Stock 2") &&
-      !p.notes?.includes("S2")
-    );
+    const isDirectStock3 = isDirectStock3Production(p);
 
     if (isDirectStock3) {
       deltas.push({ reference: refCode, delta3: -qty });
@@ -2260,9 +2355,9 @@ export function findDuplicateInvoiceMatch(
 
   const excludeId = (options?.excludeInvoiceId || "").trim();
 
-  // 1. Check `invoices` collection (ignore cancelled invoices and self)
+  // 1. Check `invoices` collection (ignore cancelled/reversed invoices and self)
   for (const inv of receivingInvoices) {
-    if (!inv || inv.status === "cancelled") continue;
+    if (!inv || inv.status === "cancelled" || inv.status === "reversed") continue;
     if (excludeId && inv.id === excludeId) continue;
     if (normalizeInvoiceNumberKey(inv.invoiceNumber) === cleanKey) {
       if (options?.allowSamePendingInvoiceNumber && inv.status === "pending") {
@@ -2382,152 +2477,278 @@ export async function assertInvoiceNumberNotDuplicate(
   }
 }
 
+const inFlightApproveInvoiceLocks = new Set<string>();
+
+function createReceivingInvoiceFirestoreAdapter(): ReceivingInvoiceStoreAdapter {
+  return {
+    async runTransaction<T>(fn: (tx: {
+      get(collectionName: string, docId: string): Promise<Record<string, any> | null>;
+      set(collectionName: string, docId: string, data: Record<string, any>, options?: { merge?: boolean }): void;
+    }) => Promise<T>): Promise<T> {
+      return await runTransaction(db, async (firestoreTx) => {
+        return await fn({
+          async get(collectionName: string, docId: string) {
+            const snap = await firestoreTx.get(doc(db, collectionName, docId));
+            return snap.exists() ? (snap.data() as Record<string, any>) : null;
+          },
+          set(collectionName: string, docId: string, data: Record<string, any>, options?: { merge?: boolean }) {
+            const cleaned = cleanDocData(data);
+            if (options?.merge) {
+              firestoreTx.set(doc(db, collectionName, docId), cleaned, { merge: true });
+            } else {
+              firestoreTx.set(doc(db, collectionName, docId), cleaned);
+            }
+          }
+        });
+      });
+    }
+  };
+}
+
 /**
- * 10. Approve Intake Receiving Invoice (Atomically adds scanned items to Stock 1 or Stock 3)
+ * 10. Approve Intake Receiving Invoice (Atomically reads live invoice & posts final quantities to Stock 1/2/3)
  */
 export async function executeProtectedApproveInvoice(
   invoiceId: string,
   operatorName: string
 ) {
-  const invoiceRef = doc(db, "invoices", invoiceId);
-  const invoiceSnap = await getDoc(invoiceRef);
-
-  if (!invoiceSnap.exists()) {
-    throw new Error("Receiving invoice session does not exist.");
+  const cleanInvoiceId = (invoiceId || "").trim();
+  if (!cleanInvoiceId) {
+    throw new Error("Receiving invoice ID is required.");
   }
 
-  const invoiceData = invoiceSnap.data() as ReceivingInvoice;
-
-  if (invoiceData.status === "approved") {
-    throw new Error("This invoice has ALREADY been approved. Duplicate stock addition prevented.");
+  if (inFlightApproveInvoiceLocks.has(cleanInvoiceId)) {
+    throw new Error("Approval is already in progress for this invoice. Duplicate stock addition prevented.");
   }
-  if (invoiceData.status === "cancelled") {
-    throw new Error("This invoice has been cancelled and cannot be approved.");
-  }
-  if (!invoiceData.items || invoiceData.items.length === 0) {
-    throw new Error("Invoice contains no scanned boxes to approve.");
-  }
+  inFlightApproveInvoiceLocks.add(cleanInvoiceId);
 
-  // Strictly block approving a duplicate invoice number that already exists in invoices or mesh_excel_invoices
-  await assertInvoiceNumberNotDuplicate(invoiceData.invoiceNumber, {
-    excludeInvoiceId: invoiceId,
-    operatorName,
-    attemptedOperation: "INVOICE_APPROVE"
-  });
+  try {
+    const invoiceRef = doc(db, "invoices", cleanInvoiceId);
+    const preSnap = await getDoc(invoiceRef);
 
-  const timestamp = new Date().toISOString();
-  const deltas: ProtectedStockDelta[] = [];
-  const transactions: any[] = [];
-  const boxDocs: { id: string; doc: any }[] = [];
-
-  // Group quantities per reference
-  const grouped: Record<string, { s1: number; s2Normal: number; s2Disassembly: number; s3: number }> = {};
-  invoiceData.items.forEach((item) => {
-    const code = item.reference.trim().toUpperCase();
-    if (!grouped[code]) grouped[code] = { s1: 0, s2Normal: 0, s2Disassembly: 0, s3: 0 };
-    if (item.destinationStock === "Stock 3") {
-      grouped[code].s3 += item.quantity;
-    } else if (item.destinationStock === "Stock 2") {
-      if ((item as any).destStock2Subtype === "disassembly") {
-        grouped[code].s2Disassembly += item.quantity;
-      } else {
-        grouped[code].s2Normal += item.quantity;
-      }
-    } else {
-      grouped[code].s1 += item.quantity;
+    if (!preSnap.exists()) {
+      throw new Error("Receiving invoice session does not exist.");
     }
-  });
 
-  Object.entries(grouped).forEach(([code, vals]) => {
-    if (vals.s1 > 0) deltas.push({ reference: code, delta1: vals.s1 });
-    if (vals.s2Normal > 0) deltas.push({ reference: code, delta2: vals.s2Normal, delta2Subtype: "normal" });
-    if (vals.s2Disassembly > 0) deltas.push({ reference: code, delta2: vals.s2Disassembly, delta2Subtype: "disassembly" });
-    if (vals.s3 > 0) deltas.push({ reference: code, delta3: vals.s3 });
-  });
+    const preData = preSnap.data() as ReceivingInvoice;
+    if (preData.status === "approved") {
+      throw new Error("This invoice has ALREADY been approved. Duplicate stock addition prevented.");
+    }
+    if (preData.status === "cancelled" || preData.status === "reversed") {
+      throw new Error(`This invoice is ${preData.status} and cannot be approved.`);
+    }
 
-  invoiceData.items.forEach((item, i) => {
-    const isStock3 = item.destinationStock === "Stock 3";
-    const isStock2 = item.destinationStock === "Stock 2";
-    const targetStock: "Stock 1" | "Stock 2" | "Stock 3" = isStock3 ? "Stock 3" : isStock2 ? "Stock 2" : "Stock 1";
-    const moveType: "STOCK 1 IN" | "STOCK 2 IN" | "STOCK 3 IN" = isStock3 ? "STOCK 3 IN" : isStock2 ? "STOCK 2 IN" : "STOCK 1 IN";
-    const targetLabel = isStock3
-      ? "Stock 3 (Steering Wheels)"
-      : isStock2
-      ? "Stock 2 (Production WIP / Precosido)"
-      : "Stock 1 (Mallas Not Touched)";
-    const diff = item.quantity - item.expectedQty;
-    const discNote =
-      diff !== 0
-        ? `Discrepancy: Label=${item.expectedQty}, Real=${item.quantity} (${diff > 0 ? "+" : ""}${diff} PCS)`
-        : "";
-
-    const safeBoxDocId = (item.id || item.boxBarcode || `box-${Date.now()}-${i}`)
-      .replace(/[\/\\]/g, "-")
-      .replace(/\s+/g, "_");
-
-    boxDocs.push({
-      id: safeBoxDocId,
-      doc: {
-        id: safeBoxDocId,
-        barcode: item.boxBarcode,
-        reference: item.reference.trim().toUpperCase(),
-        expectedQty: item.expectedQty,
-        actualQty: item.quantity,
-        location: isStock3 ? "Finished Goods" : isStock2 ? "Production Line" : "Warehouse Storeroom",
-        createdAt: item.scannedAt || timestamp,
-        updatedAt: timestamp,
-        materialType: item.materialType || (isStock3 ? "Steering Wheel" : isStock2 ? "Precosido / WIP" : "Mesh"),
-        invoiceNumber: invoiceData.invoiceNumber,
-        palletQuality: discNote,
-        destinationStock: targetStock
-      }
-    });
-
-    const prefix = isStock3 ? "s3in" : isStock2 ? "s2in" : "s1in";
-    const transId = `trans-${prefix}-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 5)}`;
-    transactions.push({
-      id: transId,
-      barcode: item.boxBarcode,
-      reference: item.reference.trim().toUpperCase(),
-      movementType: moveType,
-      stock: targetStock,
-      quantity: item.quantity,
-      expectedQty: item.expectedQty,
-      actualQty: item.quantity,
-      difference: diff,
+    // Strictly block approving a duplicate invoice number that already exists in invoices or mesh_excel_invoices
+    await assertInvoiceNumberNotDuplicate(preData.invoiceNumber, {
+      excludeInvoiceId: cleanInvoiceId,
       operatorName,
-      timestamp,
-      notes:
-        diff !== 0
-          ? `Received via Invoice ${invoiceData.invoiceNumber} -> ${targetLabel} (Label: ${item.expectedQty} | Count: ${item.quantity} | Diff: ${diff > 0 ? "+" : ""}${diff} PCS)`
-          : `Received via Invoice ${invoiceData.invoiceNumber} -> ${targetLabel}`,
-      invoiceNumber: invoiceData.invoiceNumber,
-      palletQuality: discNote,
-      destinationStock: targetStock
+      attemptedOperation: "INVOICE_APPROVE"
     });
-  });
 
-  await executeProtectedStockOperation({
-    operationType: "INVOICE_APPROVE",
-    deltas,
-    operatorName,
-    transactions,
-    additionalWrites: (transaction) => {
-      // Save boxes
-      for (const b of boxDocs) {
-        transaction.set(doc(db, "boxes", b.id), cleanDocData(b.doc));
+    await runTransaction(db, async (transaction) => {
+      // 1. Read LIVE authoritative invoice inside the transaction so any post-scan pending edits are guaranteed to apply
+      const liveSnap = await transaction.get(invoiceRef);
+      if (!liveSnap.exists()) {
+        throw new Error("Receiving invoice session does not exist.");
       }
-      // Update invoice status
+
+      const invoiceData = liveSnap.data() as ReceivingInvoice;
+      if (invoiceData.status === "approved") {
+        throw new Error("This invoice has ALREADY been approved. Duplicate stock addition prevented.");
+      }
+      if (invoiceData.status === "cancelled" || invoiceData.status === "reversed") {
+        throw new Error(`This invoice is ${invoiceData.status} and cannot be approved.`);
+      }
+      if (!invoiceData.items || invoiceData.items.length === 0) {
+        throw new Error("Invoice contains no scanned boxes to approve.");
+      }
+
+      // Group final corrected quantities per reference
+      const grouped: Record<string, { s1: number; s2Normal: number; s2Disassembly: number; s3: number }> = {};
+      invoiceData.items.forEach((item) => {
+        const code = (item.reference || "").trim().toUpperCase();
+        if (!code) return;
+        const qty = Number(item.quantity) || 0;
+        if (qty <= 0) {
+          throw new Error(`INVALID_QUANTITY: Reference "${code}" has non-positive quantity (${qty}).`);
+        }
+        if (!grouped[code]) grouped[code] = { s1: 0, s2Normal: 0, s2Disassembly: 0, s3: 0 };
+        if (item.destinationStock === "Stock 3") {
+          grouped[code].s3 += qty;
+        } else if (item.destinationStock === "Stock 2") {
+          if ((item as any).destStock2Subtype === "disassembly") {
+            grouped[code].s2Disassembly += qty;
+          } else {
+            grouped[code].s2Normal += qty;
+          }
+        } else {
+          grouped[code].s1 += qty;
+        }
+      });
+
+      // 2. ALL READS FIRST inside transaction
+      const refEntries: {
+        code: string;
+        refDocRef: ReturnType<typeof doc>;
+        s1Before: number;
+        s1After: number;
+        s2Before: number;
+        s2After: number;
+        s2NormalAfter: number;
+        s2DisassemblyAfter: number;
+        s3Before: number;
+        s3After: number;
+      }[] = [];
+
+      for (const [code, vals] of Object.entries(grouped)) {
+        const refDocRef = doc(db, "references", code);
+        const refSnap = await transaction.get(refDocRef);
+        if (!refSnap.exists()) {
+          throw new Error(`UNKNOWN_REFERENCE_BLOCKED: Reference "${code}" does not exist in master catalog.`);
+        }
+        const refData = refSnap.data() as Reference;
+        const s1Before = Number(refData.stock1) || 0;
+        const s2Before = Number(refData.stock2) || 0;
+        const s3Before = Number(refData.stock3) || 0;
+        const s2DisBefore = Number(refData.stock2Disassembly) || 0;
+        const s2NormBefore =
+          typeof refData.stock2Normal === "number" &&
+          refData.stock2Normal + s2DisBefore === s2Before
+            ? refData.stock2Normal
+            : s2Before - s2DisBefore;
+
+        const s1After = s1Before + vals.s1;
+        const s2NormalAfter = s2NormBefore + vals.s2Normal;
+        const s2DisassemblyAfter = s2DisBefore + vals.s2Disassembly;
+        const s2After = s2NormalAfter + s2DisassemblyAfter;
+        const s3After = s3Before + vals.s3;
+
+        refEntries.push({
+          code,
+          refDocRef,
+          s1Before,
+          s1After,
+          s2Before,
+          s2After,
+          s2NormalAfter,
+          s2DisassemblyAfter,
+          s3Before,
+          s3After
+        });
+      }
+
+      const timestamp = new Date().toISOString();
+      const entryByCode = new Map(refEntries.map((e) => [e.code, e]));
+
+      // 3. ALL WRITES: update references, save boxes, append audit transactions, mark invoice approved
+      for (const entry of refEntries) {
+        transaction.set(
+          entry.refDocRef,
+          cleanDocData({
+            stock1: entry.s1After,
+            stock2: entry.s2After,
+            stock2Normal: entry.s2NormalAfter,
+            stock2Disassembly: entry.s2DisassemblyAfter,
+            stock3: entry.s3After,
+            currentStock: entry.s1After + entry.s2After + entry.s3After,
+            lastUpdate: timestamp
+          }),
+          { merge: true }
+        );
+      }
+
+      invoiceData.items.forEach((item, i) => {
+        const code = (item.reference || "").trim().toUpperCase();
+        const isStock3 = item.destinationStock === "Stock 3";
+        const isStock2 = item.destinationStock === "Stock 2";
+        const targetStock: "Stock 1" | "Stock 2" | "Stock 3" = isStock3 ? "Stock 3" : isStock2 ? "Stock 2" : "Stock 1";
+        const moveType: "STOCK 1 IN" | "STOCK 2 IN" | "STOCK 3 IN" = isStock3 ? "STOCK 3 IN" : isStock2 ? "STOCK 2 IN" : "STOCK 1 IN";
+        const targetLabel = isStock3
+          ? "Stock 3 (Steering Wheels)"
+          : isStock2
+          ? "Stock 2 (Production WIP / Precosido)"
+          : "Stock 1 (Mallas Not Touched)";
+        const diff = item.quantity - item.expectedQty;
+        const discNote =
+          diff !== 0
+            ? `Discrepancy: Label=${item.expectedQty}, Real=${item.quantity} (${diff > 0 ? "+" : ""}${diff} PCS)`
+            : "";
+
+        const safeBoxDocId = (item.id || item.boxBarcode || `box-${cleanInvoiceId}-${i}`)
+          .replace(/[\/\\]/g, "-")
+          .replace(/\s+/g, "_");
+
+        transaction.set(
+          doc(db, "boxes", safeBoxDocId),
+          cleanDocData({
+            id: safeBoxDocId,
+            barcode: item.boxBarcode,
+            reference: code,
+            expectedQty: item.expectedQty,
+            actualQty: item.quantity,
+            location: isStock3 ? "Finished Goods" : isStock2 ? "Production Line" : "Warehouse Storeroom",
+            createdAt: item.scannedAt || timestamp,
+            updatedAt: timestamp,
+            materialType: item.materialType || (isStock3 ? "Steering Wheel" : isStock2 ? "Precosido / WIP" : "Mesh"),
+            invoiceNumber: invoiceData.invoiceNumber,
+            palletQuality: discNote,
+            destinationStock: targetStock
+          })
+        );
+
+        const prefix = isStock3 ? "s3in" : isStock2 ? "s2in" : "s1in";
+        // Deterministic transaction ID prevents duplicate stock transactions on retry
+        const transId = `trans-${prefix}-${cleanInvoiceId}-${i}`
+          .replace(/[^a-zA-Z0-9_\-:.]/g, "_")
+          .slice(0, 120);
+        const refSnap = entryByCode.get(code);
+
+        transaction.set(
+          doc(db, "transactions", transId),
+          cleanDocData({
+            id: transId,
+            barcode: item.boxBarcode,
+            reference: code,
+            movementType: moveType,
+            stock: targetStock,
+            quantity: item.quantity,
+            expectedQty: item.expectedQty,
+            actualQty: item.quantity,
+            difference: diff,
+            operatorName,
+            timestamp,
+            stock1Before: refSnap?.s1Before,
+            stock1After: refSnap?.s1After,
+            stock2Before: refSnap?.s2Before,
+            stock2After: refSnap?.s2After,
+            stock3Before: refSnap?.s3Before,
+            stock3After: refSnap?.s3After,
+            notes:
+              diff !== 0
+                ? `Received via Invoice ${invoiceData.invoiceNumber}${invoiceData.modifiedAfterScanning ? " (Modified After Scanning)" : ""} -> ${targetLabel} (Label: ${item.expectedQty} | Count: ${item.quantity} | Diff: ${diff > 0 ? "+" : ""}${diff} PCS)`
+                : `Received via Invoice ${invoiceData.invoiceNumber}${invoiceData.modifiedAfterScanning ? " (Modified After Scanning)" : ""} -> ${targetLabel}`,
+            invoiceNumber: invoiceData.invoiceNumber,
+            palletQuality: discNote,
+            destinationStock: targetStock
+          })
+        );
+      });
+
+      // Preserve modifiedAfterScanning, originalScannedItems, originalScannedTotalQuantity, and modificationHistory
       transaction.update(
         invoiceRef,
         cleanDocData({
           status: "approved",
           approvedAt: timestamp,
-          approvedBy: operatorName
+          approvedBy: operatorName,
+          updatedAt: timestamp,
+          updatedBy: operatorName
         })
       );
-    }
-  });
+    });
+  } finally {
+    inFlightApproveInvoiceLocks.delete(cleanInvoiceId);
+  }
 }
 
 /**
@@ -2609,178 +2830,79 @@ export async function executeProtectedSubmitAdjustment(
 export const executeProtectedAdjustment = executeProtectedSubmitAdjustment;
 
 /**
- * 12. Modify an existing invoice with automatic Stock 1 / Stock 3 reconciliation
+ * 12. Modify an existing Receiving Invoice (pending or approved) with atomic delta Stock 1/2/3
+ *     reconciliation, immutable original scan preservation, and idempotent audit trail.
  */
 export async function executeProtectedUpdateInvoice(
   updatedInvoice: ReceivingInvoice,
   previousInvoice: ReceivingInvoice | undefined,
-  operatorName: string
-) {
-  const timestamp = new Date().toISOString();
-  const totalBoxes = updatedInvoice.items?.length || 0;
-  const totalQuantity = (updatedInvoice.items || []).reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
-
-  const safeInvoice: ReceivingInvoice = {
-    ...updatedInvoice,
-    totalBoxes,
-    totalQuantity,
-    invoiceNumber: updatedInvoice.invoiceNumber.trim().toUpperCase()
-  };
-
-  const isPostApprovalModification =
-    safeInvoice.status === "approved" && previousInvoice && previousInvoice.status === "approved";
-
-  if (isPostApprovalModification) {
-    safeInvoice.modifiedAfterScanning = true;
-    safeInvoice.modifiedAfterScanningAt = timestamp;
-    safeInvoice.modifiedAfterScanningBy = operatorName;
+  operatorName: string,
+  options?: {
+    reason?: string;
+    editRequestId?: string;
+    actingUser?: Pick<User, "id" | "fullName" | "role">;
   }
+) {
+  const cleanedNumber = (updatedInvoice.invoiceNumber || "").trim().toUpperCase();
+  const actingUser: Pick<User, "id" | "fullName" | "role"> = options?.actingUser || {
+    id: operatorName || "manager",
+    fullName: operatorName || "Manager",
+    role: "admin"
+  };
 
   // Prevent renaming an invoice to a number that already exists on another active invoice
   if (
-    safeInvoice.status !== "cancelled" &&
+    updatedInvoice.status !== "cancelled" &&
     (!previousInvoice ||
       normalizeInvoiceNumberKey(previousInvoice.invoiceNumber) !==
-        normalizeInvoiceNumberKey(safeInvoice.invoiceNumber))
+        normalizeInvoiceNumberKey(cleanedNumber))
   ) {
-    await assertInvoiceNumberNotDuplicate(safeInvoice.invoiceNumber, {
-      excludeInvoiceId: safeInvoice.id,
-      operatorName,
+    await assertInvoiceNumberNotDuplicate(cleanedNumber, {
+      excludeInvoiceId: updatedInvoice.id,
+      operatorName: actingUser.fullName,
       attemptedOperation: "INVOICE_UPDATE"
     });
   }
 
-  const invoiceRef = doc(db, "invoices", safeInvoice.id);
+  const editRequestId =
+    (options?.editRequestId || "").trim() ||
+    `invedit-${updatedInvoice.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-  if (isPostApprovalModification) {
-    // Calculate differences per reference
-    const oldMap: Record<string, { s1: number; s2: number; s3: number }> = {};
-    (previousInvoice.items || []).forEach((it) => {
-      const code = it.reference.trim().toUpperCase();
-      if (!oldMap[code]) oldMap[code] = { s1: 0, s2: 0, s3: 0 };
-      if (it.destinationStock === "Stock 3") {
-        oldMap[code].s3 += Number(it.quantity) || 0;
-      } else if (it.destinationStock === "Stock 2") {
-        oldMap[code].s2 += Number(it.quantity) || 0;
-      } else {
-        oldMap[code].s1 += Number(it.quantity) || 0;
-      }
-    });
-
-    const newMap: Record<string, { s1: number; s2: number; s3: number }> = {};
-    (safeInvoice.items || []).forEach((it) => {
-      const code = it.reference.trim().toUpperCase();
-      if (!newMap[code]) newMap[code] = { s1: 0, s2: 0, s3: 0 };
-      if (it.destinationStock === "Stock 3") {
-        newMap[code].s3 += Number(it.quantity) || 0;
-      } else if (it.destinationStock === "Stock 2") {
-        newMap[code].s2 += Number(it.quantity) || 0;
-      } else {
-        newMap[code].s1 += Number(it.quantity) || 0;
-      }
-    });
-
-    const allRefs = Array.from(new Set([...Object.keys(oldMap), ...Object.keys(newMap)]));
-    const deltas: ProtectedStockDelta[] = [];
-    const transactions: any[] = [];
-
-    allRefs.forEach((code) => {
-      const deltaS1 = (newMap[code]?.s1 || 0) - (oldMap[code]?.s1 || 0);
-      const deltaS2 = (newMap[code]?.s2 || 0) - (oldMap[code]?.s2 || 0);
-      const deltaS3 = (newMap[code]?.s3 || 0) - (oldMap[code]?.s3 || 0);
-
-      if (deltaS1 !== 0 || deltaS2 !== 0 || deltaS3 !== 0) {
-        deltas.push({
-          reference: code,
-          delta1: deltaS1,
-          delta2: deltaS2,
-          delta3: deltaS3
-        });
-
-        if (deltaS1 !== 0) {
-          const transId = `trans-invmod-s1-${Date.now()}-${code}-${Math.random().toString(36).substring(2, 5)}`;
-          transactions.push({
-            id: transId,
-            reference: code,
-            movementType: deltaS1 > 0 ? "STOCK 1 IN" : "STOCK 1 OUT",
-            stock: "Stock 1",
-            quantity: Math.abs(deltaS1),
-            actualQty: Math.abs(deltaS1),
-            difference: deltaS1,
-            operatorName,
-            timestamp,
-            notes: `Invoice ${safeInvoice.invoiceNumber} modified: ${deltaS1 > 0 ? `+${deltaS1}` : deltaS1} PCS adjustment on Stock 1`,
-            invoiceNumber: safeInvoice.invoiceNumber,
-            destinationStock: "Stock 1"
-          });
-        }
-
-        if (deltaS2 !== 0) {
-          const transId = `trans-invmod-s2-${Date.now()}-${code}-${Math.random().toString(36).substring(2, 5)}`;
-          transactions.push({
-            id: transId,
-            reference: code,
-            movementType: deltaS2 > 0 ? "STOCK 2 IN" : "STOCK 2 OUT",
-            stock: "Stock 2",
-            quantity: Math.abs(deltaS2),
-            actualQty: Math.abs(deltaS2),
-            difference: deltaS2,
-            operatorName,
-            timestamp,
-            notes: `Invoice ${safeInvoice.invoiceNumber} modified: ${deltaS2 > 0 ? `+${deltaS2}` : deltaS2} PCS adjustment on Stock 2`,
-            invoiceNumber: safeInvoice.invoiceNumber,
-            destinationStock: "Stock 2"
-          });
-        }
-
-        if (deltaS3 !== 0) {
-          const transId = `trans-invmod-s3-${Date.now()}-${code}-${Math.random().toString(36).substring(2, 5)}`;
-          transactions.push({
-            id: transId,
-            reference: code,
-            movementType: deltaS3 > 0 ? "STOCK 3 IN" : "STOCK 3 OUT",
-            stock: "Stock 3",
-            quantity: Math.abs(deltaS3),
-            actualQty: Math.abs(deltaS3),
-            difference: deltaS3,
-            operatorName,
-            timestamp,
-            notes: `Invoice ${safeInvoice.invoiceNumber} modified: ${deltaS3 > 0 ? `+${deltaS3}` : deltaS3} PCS adjustment on Stock 3`,
-            invoiceNumber: safeInvoice.invoiceNumber,
-            destinationStock: "Stock 3"
-          });
-        }
-      }
-    });
-
-    await executeProtectedStockOperation({
-      operationType: "INVOICE_UPDATE_RECONCILE",
-      deltas,
-      operatorName,
-      transactions,
-      additionalWrites: (transaction) => {
-        transaction.set(
-          invoiceRef,
-          cleanDocData({
-            ...safeInvoice,
-            updatedAt: timestamp,
-            updatedBy: operatorName
-          }),
-          { merge: true }
-        );
-      }
-    });
-  } else {
-    // No stock impact (e.g. pending invoice edit)
-    await setDoc(
-      invoiceRef,
-      cleanDocData({
-        ...safeInvoice,
-        updatedAt: timestamp,
-        updatedBy: operatorName
-      }),
-      { merge: true }
+  const store = createReceivingInvoiceFirestoreAdapter();
+  try {
+    return await editReceivingInvoiceAfterScan(
+      {
+        invoiceId: updatedInvoice.id,
+        updatedInvoiceNumber: cleanedNumber,
+        updatedNotes: updatedInvoice.notes,
+        updatedItems: updatedInvoice.items || [],
+        reason: options?.reason ?? "",
+        actingUser,
+        editRequestId
+      },
+      store
     );
+  } catch (err: any) {
+    const msg = String(err?.message || err);
+    if (
+      msg.includes("NEGATIVE_STOCK_BLOCKED") ||
+      msg.includes("DUPLICATE_EDIT_BLOCKED") ||
+      msg.includes("PERMISSION_DENIED") ||
+      msg.includes("CONCURRENT_EDIT_BLOCKED")
+    ) {
+      logProtectionIncident({
+        eventType: msg.includes("NEGATIVE_STOCK_BLOCKED")
+          ? "NEGATIVE_STOCK_BLOCKED"
+          : msg.includes("PERMISSION_DENIED")
+          ? "UNAUTHORIZED_ACTION_BLOCKED"
+          : "DUPLICATE_BLOCKED",
+        attemptedOperation: "MANAGER_INVOICE_POST_SCAN_EDIT",
+        reason: msg,
+        operator: actingUser.fullName,
+        source: "ReceivingInvoiceCorrection"
+      });
+    }
+    throw err;
   }
 }
 
@@ -2999,11 +3121,12 @@ export async function executeProtectedEditOperation(
     const delta = newQty - oldQty;
     const refCode = prodData.reference.trim().toUpperCase();
 
-    deltas.push({
-      reference: refCode,
-      delta2: -delta,
-      delta3: delta
-    });
+    const isDirectStock3 = isDirectStock3Production(prodData);
+    deltas.push(
+      isDirectStock3
+        ? { reference: refCode, delta3: delta }
+        : { reference: refCode, delta2: -delta, delta3: delta }
+    );
 
     const historyEntry = {
       action: "EDIT",
@@ -3133,6 +3256,12 @@ export async function executeProtectedEditOperation(
 
     if (txData.movementType === "TRANSFER S1->S2" || txData.movementType === "TRANSFER") {
       deltas.push({ reference: refCode, delta1: -delta, delta2: delta });
+    } else if (
+      txData.movementType === RETURN_S3_MOVEMENT_TYPE ||
+      txData.stock === RETURN_S3_STOCK_FLOW ||
+      txData.operationType === "RETURN_S3_TO_UNWRAPPED_S2"
+    ) {
+      deltas.push({ reference: refCode, delta2: delta, delta2Subtype: "disassembly", delta3: -delta });
     } else if (txData.movementType === "RETURN S3->S1" || txData.stock === "Stock 3 -> Stock 1") {
       deltas.push({ reference: refCode, delta1: delta, delta3: -delta });
     } else if (txData.movementType === "RETURN S2->S1" || txData.movementType?.includes("RETURN")) {
@@ -3327,11 +3456,12 @@ export async function executeProtectedDeleteOrReverseOperation(
     const prodData = prodSnap.data() as Production;
     const refCode = prodData.reference.trim().toUpperCase();
 
-    deltas.push({
-      reference: refCode,
-      delta2: prodData.quantity,
-      delta3: -prodData.quantity
-    });
+    const isDirectStock3 = isDirectStock3Production(prodData);
+    deltas.push(
+      isDirectStock3
+        ? { reference: refCode, delta3: -prodData.quantity }
+        : { reference: refCode, delta2: prodData.quantity, delta3: -prodData.quantity }
+    );
 
     const transId = `trans-del-prod-${Date.now()}`;
     transactions.push({
@@ -3377,12 +3507,13 @@ export async function executeProtectedDeleteOrReverseOperation(
       deltas.push({ reference: refCode, delta3: scrapData.quantity });
     }
 
+    const scrapStockLabel = scrapData.stockDeductedFrom || "Stock 3";
     const transId = `trans-del-scrap-${Date.now()}`;
     transactions.push({
       id: transId,
       reference: refCode,
-      movementType: scrapData.stockDeductedFrom === "Stock 2" ? "STOCK 2 IN" : "STOCK 3 IN",
-      stock: scrapData.stockDeductedFrom,
+      movementType: `${scrapStockLabel.toUpperCase()} IN`,
+      stock: scrapStockLabel,
       quantity: scrapData.quantity,
       operatorName: `${operatorName} (Reversal)`,
       timestamp,
@@ -3468,6 +3599,12 @@ export async function executeProtectedDeleteOrReverseOperation(
 
     if (txData.movementType === "TRANSFER S1->S2" || txData.movementType === "TRANSFER") {
       deltas.push({ reference: refCode, delta1: qty, delta2: -qty });
+    } else if (
+      txData.movementType === RETURN_S3_MOVEMENT_TYPE ||
+      txData.stock === RETURN_S3_STOCK_FLOW ||
+      txData.operationType === "RETURN_S3_TO_UNWRAPPED_S2"
+    ) {
+      deltas.push({ reference: refCode, delta2: -qty, delta2Subtype: "disassembly", delta3: qty });
     } else if (txData.movementType === "RETURN S3->S1" || txData.stock === "Stock 3 -> Stock 1") {
       deltas.push({ reference: refCode, delta1: -qty, delta3: qty });
     } else if (txData.movementType === "RETURN S2->S1" || txData.movementType?.includes("RETURN")) {
@@ -3558,7 +3695,22 @@ export async function executeProtectedDeleteBox(
   const boxQty = box?.actualQty !== undefined ? box.actualQty : box?.expectedQty || 0;
   const timestamp = new Date().toISOString();
 
-  const deltas: ProtectedStockDelta[] = refCode ? [{ reference: refCode, delta1: -boxQty }] : [];
+  const boxStock: "Stock 1" | "Stock 2" | "Stock 3" =
+    box?.destinationStock === "Stock 3"
+      ? "Stock 3"
+      : box?.destinationStock === "Stock 2"
+      ? "Stock 2"
+      : "Stock 1";
+
+  const deltas: ProtectedStockDelta[] = refCode
+    ? [
+        boxStock === "Stock 3"
+          ? { reference: refCode, delta3: -boxQty }
+          : boxStock === "Stock 2"
+          ? { reference: refCode, delta2: -boxQty }
+          : { reference: refCode, delta1: -boxQty }
+      ]
+    : [];
 
   const transId = `trans-delbox-${Date.now()}`;
   const transactions: any[] = refCode
@@ -3567,12 +3719,12 @@ export async function executeProtectedDeleteBox(
           id: transId,
           barcode: box?.barcode || boxId,
           reference: refCode,
-          movementType: "STOCK 1 REMOVED",
-          stock: "Stock 1",
+          movementType: `${boxStock.toUpperCase()} REMOVED`,
+          stock: boxStock,
           quantity: boxQty,
           operatorName,
           timestamp,
-          notes: `Deleted carton box ${box?.barcode || boxId} (${boxQty} PCS removed from Stock 1)`
+          notes: `Deleted carton box ${box?.barcode || boxId} (${boxQty} PCS removed from ${boxStock})`
         }
       ]
     : [];
@@ -3620,10 +3772,29 @@ export async function executeProtectedUpdateBox(
   const deltas: ProtectedStockDelta[] = [];
   const transactions: any[] = [];
 
-  if (oldRefCode && newRefCode && oldRefCode !== newRefCode) {
-    // Reassigned
-    deltas.push({ reference: oldRefCode, delta1: -oldQty });
-    deltas.push({ reference: newRefCode, delta1: newQty });
+  const boxStock: "Stock 1" | "Stock 2" | "Stock 3" =
+    (updatedFields.destinationStock || oldBox?.destinationStock) === "Stock 3"
+      ? "Stock 3"
+      : (updatedFields.destinationStock || oldBox?.destinationStock) === "Stock 2"
+      ? "Stock 2"
+      : "Stock 1";
+  const oldBoxStock: "Stock 1" | "Stock 2" | "Stock 3" =
+    oldBox?.destinationStock === "Stock 3"
+      ? "Stock 3"
+      : oldBox?.destinationStock === "Stock 2"
+      ? "Stock 2"
+      : "Stock 1";
+  const makeBoxDelta = (ref: string, stock: "Stock 1" | "Stock 2" | "Stock 3", qty: number): ProtectedStockDelta =>
+    stock === "Stock 3"
+      ? { reference: ref, delta3: qty }
+      : stock === "Stock 2"
+      ? { reference: ref, delta2: qty }
+      : { reference: ref, delta1: qty };
+
+  if (oldRefCode && newRefCode && (oldRefCode !== newRefCode || oldBoxStock !== boxStock)) {
+    // Reassigned reference or destination stock
+    deltas.push(makeBoxDelta(oldRefCode, oldBoxStock, -oldQty));
+    deltas.push(makeBoxDelta(newRefCode, boxStock, newQty));
 
     const transId = `trans-reassigned-${Date.now()}`;
     transactions.push({
@@ -3631,28 +3802,28 @@ export async function executeProtectedUpdateBox(
       barcode: oldBox?.barcode || boxId,
       reference: newRefCode,
       movementType: "BOX REASSIGNED",
-      stock: "Stock 1",
+      stock: boxStock,
       quantity: newQty,
       operatorName,
       timestamp,
-      notes: `Reassigned box ${oldBox?.barcode || boxId} from ${oldRefCode} (${oldQty} PCS) to ${newRefCode} (${newQty} PCS)`
+      notes: `Reassigned box ${oldBox?.barcode || boxId} from ${oldRefCode}/${oldBoxStock} (${oldQty} PCS) to ${newRefCode}/${boxStock} (${newQty} PCS)`
     });
   } else if (oldRefCode) {
     const delta = newQty - oldQty;
     if (delta !== 0) {
-      deltas.push({ reference: oldRefCode, delta1: delta });
+      deltas.push(makeBoxDelta(oldRefCode, boxStock, delta));
 
       const transId = `trans-updbox-${Date.now()}`;
       transactions.push({
         id: transId,
         barcode: oldBox?.barcode || boxId,
         reference: oldRefCode,
-        movementType: delta > 0 ? "STOCK 1 IN" : "STOCK 1 REMOVED",
-        stock: "Stock 1",
+        movementType: delta > 0 ? `${boxStock.toUpperCase()} IN` : `${boxStock.toUpperCase()} REMOVED`,
+        stock: boxStock,
         quantity: Math.abs(delta),
         operatorName,
         timestamp,
-        notes: `Updated carton box ${oldBox?.barcode || boxId} qty from ${oldQty} to ${newQty} PCS`
+        notes: `Updated carton box ${oldBox?.barcode || boxId} qty from ${oldQty} to ${newQty} PCS (${boxStock})`
       });
     }
   }
@@ -3923,9 +4094,10 @@ export async function executeMeshPhysicalInventory(
       item.stockType !== "STOCK 2" &&
       item.stockType !== "STOCK 2 NORMAL" &&
       item.stockType !== "STOCK 2 DISASSEMBLY" &&
+      item.stockType !== "STOCK 2 UNWRAPPED" &&
       item.stockType !== "STOCK 3"
     ) {
-      throw new Error(`Stock type for ${item.reference} must be STOCK 1, STOCK 2, STOCK 2 NORMAL, STOCK 2 DISASSEMBLY, or STOCK 3.`);
+      throw new Error(`Stock type for ${item.reference} must be STOCK 1, STOCK 2, STOCK 2 NORMAL, STOCK 2 DISASSEMBLY, STOCK 2 UNWRAPPED, or STOCK 3.`);
     }
     const counted = Number(item.physicalQuantity);
     if (isNaN(counted) || counted < 0) {
@@ -3980,13 +4152,16 @@ export async function executeMeshPhysicalInventory(
       const s2Before = curRef.stock2 || 0;
       const s3Before = curRef.stock3 || 0;
       const s2DisBefore = curRef.stock2Disassembly || 0;
-      const s2NormBefore = curRef.stock2Normal !== undefined ? curRef.stock2Normal : Math.max(0, s2Before - s2DisBefore);
+      const s2NormBefore =
+        curRef.stock2Normal !== undefined && curRef.stock2Normal + s2DisBefore === s2Before
+          ? curRef.stock2Normal
+          : s2Before - s2DisBefore;
 
       let currentSystemStock = 0;
       if (item.stockType === "STOCK 1") currentSystemStock = s1Before;
       else if (item.stockType === "STOCK 2") currentSystemStock = s2Before;
       else if (item.stockType === "STOCK 2 NORMAL") currentSystemStock = s2NormBefore;
-      else if (item.stockType === "STOCK 2 DISASSEMBLY") currentSystemStock = s2DisBefore;
+      else if (item.stockType === "STOCK 2 DISASSEMBLY" || item.stockType === "STOCK 2 UNWRAPPED") currentSystemStock = s2DisBefore;
       else if (item.stockType === "STOCK 3") currentSystemStock = s3Before;
 
       if (currentSystemStock !== item.previousSystemQuantity) {
@@ -4001,8 +4176,8 @@ export async function executeMeshPhysicalInventory(
       let s1After = s1Before;
       let s2After = s2Before;
       let s3After = s3Before;
-      let s2NormAfter = curRef.stock2Normal !== undefined ? curRef.stock2Normal : Math.max(0, s2Before - s2DisBefore);
-      let s2DisAfter = curRef.stock2Disassembly || 0;
+      let s2NormAfter = s2NormBefore;
+      let s2DisAfter = s2DisBefore;
 
       if (item.stockType === "STOCK 1") {
         s1After = countedQty;
@@ -4012,7 +4187,7 @@ export async function executeMeshPhysicalInventory(
         s2After = s2NormAfter + s2DisAfter;
         curRef.stock2Normal = s2NormAfter;
         curRef.stock2 = s2After;
-      } else if (item.stockType === "STOCK 2 DISASSEMBLY") {
+      } else if (item.stockType === "STOCK 2 DISASSEMBLY" || item.stockType === "STOCK 2 UNWRAPPED") {
         s2DisAfter = countedQty;
         s2After = s2NormAfter + s2DisAfter;
         curRef.stock2Disassembly = s2DisAfter;
@@ -4066,8 +4241,8 @@ export async function executeMeshPhysicalInventory(
         ? "Stock 1" 
         : item.stockType === "STOCK 2 NORMAL" 
         ? "Stock 2 (Normal)"
-        : item.stockType === "STOCK 2 DISASSEMBLY"
-        ? "Stock 2 (Disassembly)"
+        : item.stockType === "STOCK 2 DISASSEMBLY" || item.stockType === "STOCK 2 UNWRAPPED"
+        ? "Stock 2 (Unwrapped)"
         : item.stockType === "STOCK 2"
         ? "Stock 2"
         : "Stock 3";
@@ -4103,4 +4278,306 @@ export async function executeMeshPhysicalInventory(
   const finalResult = { success: true, operations: operationsCreated };
   duplicateGuardCache.set(key, { timestamp: Date.now(), result: finalResult });
   return finalResult;
+}
+
+// ============================================================================
+// PURE DETERMINISTIC HELPERS (PRODUCTION CLASSIFICATION, S2/UNWRAPPED S2 MATH,
+// OPERATION DEDUP GUARD & RETURN TRANSACTION SPEC/EDIT/REVERSAL)
+// ============================================================================
+
+export function isDirectStock3Production(
+  record: { id?: string; stock?: string; notes?: string } | null | undefined
+): boolean {
+  if (!record) return false;
+  const stock = String(record.stock || "").toUpperCase();
+  const notes = String(record.notes || "").toUpperCase();
+
+  // Explicit S2 -> S3 transfer markers ALWAYS take precedence over generic Stock 3 text
+  if (
+    stock.includes("STOCK 2 -> STOCK 3") ||
+    stock.includes("S2 -> S3") ||
+    stock.includes("S2->S3") ||
+    notes.includes("STOCK 2 -> STOCK 3") ||
+    notes.includes("S2 -> S3") ||
+    notes.includes("S2->S3")
+  ) {
+    return false;
+  }
+
+  return (
+    stock === "STOCK 3" ||
+    notes.includes("DIRECT S3") ||
+    notes.includes("DIRECT STOCK 3") ||
+    notes.includes("DIRECT PRODUCTION ENTRY -> STOCK 3")
+  );
+}
+
+export function isReturnS3ToUnwrappedS2Transaction(
+  tx: Pick<InventoryTransaction, "movementType" | "stock" | "operationType" | "stock2Subtype"> | null | undefined
+): boolean {
+  if (!tx) return false;
+  const move = String(tx.movementType || "").toUpperCase();
+  const stock = String(tx.stock || "").toUpperCase();
+  const op = String(tx.operationType || "").toUpperCase();
+  return (
+    op === "RETURN_S3_TO_UNWRAPPED_S2" ||
+    move === "RETURN S3->UNWRAPPED S2" ||
+    move === "RETURN S3->S2 (UNWRAPPED)" ||
+    stock === "STOCK 3 -> UNWRAPPED S2"
+  );
+}
+
+export interface ReferenceStockStateResult {
+  s1Before: number;
+  s1After: number;
+  s2Before: number;
+  s2After: number;
+  s2NormalBefore: number;
+  s2NormalAfter: number;
+  s2DisassemblyBefore: number;
+  s2DisassemblyAfter: number;
+  s3Before: number;
+  s3After: number;
+  totalBefore: number;
+  totalAfter: number;
+}
+
+export function applyStockDeltasToReferenceState(
+  current: Pick<Reference, "stock1" | "stock2" | "stock2Normal" | "stock2Disassembly" | "stock3">,
+  deltas: ProtectedStockDelta[],
+  options: {
+    refCode: string;
+    operationType: string;
+    allowNegativeStock?: boolean;
+    clampToZeroOnNegative?: boolean;
+  }
+): ReferenceStockStateResult {
+  const s1Before = Number(current.stock1) || 0;
+  const s2Before = Number(current.stock2) || 0;
+  const s3Before = Number(current.stock3) || 0;
+  const s2DisassemblyBefore = Number(current.stock2Disassembly) || 0;
+  const s2NormalBefore =
+    typeof current.stock2Normal === "number" &&
+    current.stock2Normal + s2DisassemblyBefore === s2Before
+      ? current.stock2Normal
+      : s2Before - s2DisassemblyBefore;
+
+  let s1After = s1Before;
+  let s2NormalAfter = s2NormalBefore;
+  let s2DisassemblyAfter = s2DisassemblyBefore;
+  let s3After = s3Before;
+
+  for (const d of deltas) {
+    if (d.delta1) s1After += d.delta1;
+    if (d.delta2) {
+      if (d.delta2Subtype === "disassembly") {
+        s2DisassemblyAfter += d.delta2;
+      } else {
+        s2NormalAfter += d.delta2;
+      }
+    }
+    if (d.delta3) s3After += d.delta3;
+  }
+
+  const s1Decreased = s1After < s1Before;
+  const s2NormalDecreased = s2NormalAfter < s2NormalBefore;
+  const s2DisDecreased = s2DisassemblyAfter < s2DisassemblyBefore;
+  const s3Decreased = s3After < s3Before;
+
+  if (options.clampToZeroOnNegative) {
+    if (s1Decreased && s1After < 0) s1After = 0;
+    if (s2NormalDecreased && s2NormalAfter < 0) s2NormalAfter = 0;
+    if (s2DisDecreased && s2DisassemblyAfter < 0) s2DisassemblyAfter = 0;
+    if (s3Decreased && s3After < 0) s3After = 0;
+  } else if (!options.allowNegativeStock) {
+    if (s1Decreased && s1After < 0) {
+      throw new Error(
+        `Insufficient stock for Reference "${options.refCode}": Stock 1 would be ${s1After} (available: ${s1Before}).`
+      );
+    }
+    if (s2DisDecreased && s2DisassemblyAfter < 0) {
+      throw new Error(
+        `Insufficient Unwrapped S2 for Reference "${options.refCode}": Unwrapped S2 would be ${s2DisassemblyAfter} (available: ${s2DisassemblyBefore}).`
+      );
+    }
+    if (s2NormalDecreased && s2NormalAfter < 0) {
+      throw new Error(
+        `Insufficient Normal S2 for Reference "${options.refCode}": Normal S2 would be ${s2NormalAfter} (available: ${s2NormalBefore}).`
+      );
+    }
+    if (s3Decreased && s3After < 0) {
+      throw new Error(
+        `Insufficient stock for Reference "${options.refCode}": Stock 3 would be ${s3After} (available: ${s3Before}).`
+      );
+    }
+  }
+
+  const s2After = s2NormalAfter + s2DisassemblyAfter;
+  return {
+    s1Before,
+    s1After,
+    s2Before,
+    s2After,
+    s2NormalBefore,
+    s2NormalAfter,
+    s2DisassemblyBefore,
+    s2DisassemblyAfter,
+    s3Before,
+    s3After,
+    totalBefore: s1Before + s2Before + s3Before,
+    totalAfter: s1After + s2After + s3After
+  };
+}
+
+const inFlightOpGuards = new Set<string>();
+const completedOpGuards = new Map<string, { timestamp: number; result: any }>();
+
+export function acquireProtectedOperationGuard(
+  idempotencyKey: string
+): { status: "acquired" } | { status: "duplicate"; cachedResult: any } {
+  const now = Date.now();
+  const cached = completedOpGuards.get(idempotencyKey);
+  if (cached && now - cached.timestamp < 10_000) {
+    return { status: "duplicate", cachedResult: cached.result };
+  }
+  if (inFlightOpGuards.has(idempotencyKey)) {
+    throw new Error(`Operation "${idempotencyKey}" is already in progress. Duplicate submission blocked.`);
+  }
+  inFlightOpGuards.add(idempotencyKey);
+  return { status: "acquired" };
+}
+
+export function completeProtectedOperationGuard(
+  idempotencyKey: string,
+  result: any,
+  succeeded: boolean
+): void {
+  inFlightOpGuards.delete(idempotencyKey);
+  if (succeeded) {
+    completedOpGuards.set(idempotencyKey, { timestamp: Date.now(), result });
+  }
+}
+
+export function clearProtectedOperationGuardsForTest(): void {
+  inFlightOpGuards.clear();
+  completedOpGuards.clear();
+}
+
+export function buildReturnS3ToUnwrappedS2Spec(
+  refCode: string,
+  qty: number,
+  operatorName: string,
+  notes?: string,
+  idempotencyKey?: string
+): {
+  operationType: "RETURN_S3_TO_UNWRAPPED_S2";
+  idempotencyKey: string;
+  deltas: ProtectedStockDelta[];
+  transactions: InventoryTransaction[];
+} {
+  const cleanCode = (refCode || "").trim().toUpperCase();
+  if (!cleanCode) {
+    throw new Error("Reference code is required for return.");
+  }
+  if (typeof qty !== "number" || !Number.isFinite(qty) || !Number.isInteger(qty) || qty <= 0) {
+    throw new Error(`Invalid return quantity (${qty}). Quantity must be a positive integer.`);
+  }
+  const cleanOperator = (operatorName || "").trim() || "OPERATOR";
+  const key = (idempotencyKey || "").trim() || `ret-s3-u2-${cleanCode}-${qty}-${cleanOperator}`;
+  const timestamp = new Date().toISOString();
+  const txId = `trans-ret-s3-u2-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  return {
+    operationType: "RETURN_S3_TO_UNWRAPPED_S2",
+    idempotencyKey: key,
+    deltas: [
+      {
+        reference: cleanCode,
+        delta2: qty,
+        delta2Subtype: "disassembly",
+        delta3: -qty
+      }
+    ],
+    transactions: [
+      {
+        id: txId,
+        reference: cleanCode,
+        movementType: "RETURN S3->S2 (UNWRAPPED)",
+        stock: "Stock 3 -> Unwrapped S2",
+        operationType: "RETURN_S3_TO_UNWRAPPED_S2",
+        stock2Subtype: "disassembly",
+        destinationStock: "Stock 2",
+        quantity: qty,
+        operatorName: cleanOperator,
+        timestamp,
+        notes: (notes || "").trim() || `Returned ${qty} PCS from Stock 3 to Unwrapped S2`
+      }
+    ]
+  };
+}
+
+export function computeTransactionEditDeltas(
+  tx: InventoryTransaction,
+  newQty: number
+): { deltas: ProtectedStockDelta[]; strictNonNegative: boolean } {
+  const code = (tx.reference || "").trim().toUpperCase();
+  const oldQty = Number(tx.quantity) || 0;
+  const diff = newQty - oldQty;
+
+  if (isReturnS3ToUnwrappedS2Transaction(tx)) {
+    return {
+      deltas: [{ reference: code, delta2: diff, delta2Subtype: "disassembly", delta3: -diff }],
+      strictNonNegative: true
+    };
+  }
+
+  const move = String(tx.movementType || "").toUpperCase();
+  if (move === "RETURN S3->S1") {
+    return {
+      deltas: [{ reference: code, delta1: diff, delta3: -diff }],
+      strictNonNegative: false
+    };
+  }
+  if (move === "RETURN S2->S1") {
+    return {
+      deltas: [{ reference: code, delta1: diff, delta2: -diff, delta2Subtype: "normal" }],
+      strictNonNegative: false
+    };
+  }
+  return {
+    deltas: [{ reference: code, delta1: diff }],
+    strictNonNegative: false
+  };
+}
+
+export function computeTransactionReversalDeltas(
+  tx: InventoryTransaction
+): { deltas: ProtectedStockDelta[]; strictNonNegative: boolean } {
+  const code = (tx.reference || "").trim().toUpperCase();
+  const qty = Number(tx.quantity) || 0;
+
+  if (isReturnS3ToUnwrappedS2Transaction(tx)) {
+    return {
+      deltas: [{ reference: code, delta2: -qty, delta2Subtype: "disassembly", delta3: qty }],
+      strictNonNegative: true
+    };
+  }
+
+  const move = String(tx.movementType || "").toUpperCase();
+  if (move === "RETURN S3->S1") {
+    return {
+      deltas: [{ reference: code, delta1: -qty, delta3: qty }],
+      strictNonNegative: false
+    };
+  }
+  if (move === "RETURN S2->S1") {
+    return {
+      deltas: [{ reference: code, delta1: -qty, delta2: qty, delta2Subtype: "normal" }],
+      strictNonNegative: false
+    };
+  }
+  return {
+    deltas: [{ reference: code, delta1: -qty }],
+    strictNonNegative: false
+  };
 }

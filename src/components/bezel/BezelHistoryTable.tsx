@@ -360,9 +360,14 @@ export default function BezelHistoryTable({
                           {/* Edit button */}
                           <button
                             type="button"
-                            onClick={() => handleStartEdit(op)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
-                            title="Edit record & adjust stock"
+                            disabled={isReversed}
+                            onClick={() => !isReversed && handleStartEdit(op)}
+                            className={`p-1.5 rounded-lg transition-colors ${
+                              isReversed
+                                ? "text-slate-300 cursor-not-allowed"
+                                : "text-slate-400 hover:text-blue-600 hover:bg-blue-50 cursor-pointer"
+                            }`}
+                            title={isReversed ? "Reversed records cannot be edited" : "Edit record & adjust stock"}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>

@@ -25,11 +25,12 @@ import { formatSystemTime } from "../utils/timeUtils";
 import {
   executeProtectedStockOperation,
   executeProtectedTransfer,
-  executeProtectedReturnS3toS1,
+  executeProtectedReturnS3toUnwrappedS2,
   findDuplicateInvoiceMatch,
   checkDuplicateInvoiceAcrossSystem,
   normalizeInvoiceNumberKey
 } from "../services/protectionLayer";
+import { parseReturnQrPayload } from "../services/returnS3ToUnwrappedS2";
 import {
   fetchExpectedInvoiceForVerification,
   markInvoiceOperatorScanning,
@@ -43,6 +44,10 @@ import {
   parseBlindScanPayload,
   KeystrokeSample
 } from "../services/blindBarcodeParser";
+import {
+  getMaxBoxScanQty,
+  validateOperatorBoxScanQuantity
+} from "../utils/boxScanLimits";
 
 interface OperatorWorkspaceProps {
   boxes: Box[];
@@ -85,7 +90,7 @@ export default function OperatorWorkspace({
     return "";
   });
   
-  // Operation Mode: INTAKE (New Truck) vs TRANSFER (Pegadas) vs RETURN (S2=>S1) vs RETURN_S3 (S3=>S1) vs INCOMPLETA
+  // Operation Mode: INTAKE (New Truck) vs TRANSFER (Pegadas) vs RETURN (S2=>S1) vs RETURN_S3 (S3=>Unwrapped S2) vs INCOMPLETA
   const [opMode, setOpMode] = useState<"INTAKE" | "TRANSFER" | "RETURN" | "RETURN_S3" | "INCOMPLETA">(() => {
     try {
       const saved = localStorage.getItem("op_selected_mode");
@@ -129,8 +134,11 @@ export default function OperatorWorkspace({
 
   // Scan Inputs (Cleared after every successful box)
   const [referenceCode, setReferenceCode] = useState("");
+  const [scannedQrCode, setScannedQrCode] = useState("");
   const [quantity, setQuantity] = useState(""); // Label / Barcode Quantity (Expected)
   const [actualQuantity, setActualQuantity] = useState(""); // Real Manually Counted Quantity (Physical)
+  const returnSubmittingRef = useRef(false);
+  const returnRequestIdRef = useRef<string>(`ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
   // UX Feedback States
   const [submitting, setSubmitting] = useState(false);
@@ -506,6 +514,10 @@ export default function OperatorWorkspace({
   }, [referenceCode, references]);
 
   const matchedReference = matchedResult?.match || null;
+  const activeMaxBoxQty = useMemo(
+    () => getMaxBoxScanQty(matchedReference?.code || referenceCode),
+    [matchedReference?.code, referenceCode]
+  );
 
   // Active Pending Invoice Session from props (for INTAKE mode)
   const remotePendingInvoice = useMemo(() => {
@@ -619,8 +631,33 @@ export default function OperatorWorkspace({
         return;
       }
 
+      if (opMode === "RETURN_S3") {
+        const qrParsed = parseReturnQrPayload(raw, references);
+        if (qrParsed) {
+          setScannedQrCode(qrParsed.original);
+          setReferenceCode(qrParsed.cleanCode);
+          returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          if (qrParsed.extractedQuantity) {
+            setQuantity(String(qrParsed.extractedQuantity));
+          }
+          if (qrParsed.corrected) {
+            setAutoCorrectNotice(`QR decoded: "${raw}" ➔ "${qrParsed.cleanCode}"${qrParsed.extractedQuantity ? ` (Qty: ${qrParsed.extractedQuantity})` : ""}`);
+          } else {
+            setAutoCorrectNotice("");
+          }
+          setErrorMsg("");
+          playScanBeep();
+          quantityRef.current?.focus();
+          return;
+        }
+      }
+
       const res = resolveReference(raw);
       if (res) {
+        if (opMode === "RETURN_S3") {
+          setScannedQrCode(raw);
+          returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        }
         setReferenceCode(res.match.code);
         if (res.corrected) {
           setAutoCorrectNotice(`Scanner prefix corrected: "${raw}" ➔ "${res.match.code}"`);
@@ -634,6 +671,10 @@ export default function OperatorWorkspace({
         const stripped = raw.slice(1).toUpperCase();
         const resStripped = resolveReference(stripped);
         if (resStripped) {
+          if (opMode === "RETURN_S3") {
+            setScannedQrCode(raw);
+            returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          }
           setReferenceCode(resStripped.match.code);
           setAutoCorrectNotice(`Scanner prefix '${raw[0]}' auto-removed ➔ "${resStripped.match.code}"`);
           setErrorMsg("");
@@ -658,8 +699,24 @@ export default function OperatorWorkspace({
 
     if (!val) {
       setReferenceCode("");
+      setScannedQrCode("");
       setAutoCorrectNotice("");
       return;
+    }
+
+    if (opMode === "RETURN_S3") {
+      setScannedQrCode(val.trim());
+      returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const qrParsed = parseReturnQrPayload(val, references);
+      if (qrParsed && qrParsed.extractedQuantity) {
+        setReferenceCode(qrParsed.cleanCode);
+        setQuantity(String(qrParsed.extractedQuantity));
+        setAutoCorrectNotice(`QR decoded: "${val.trim()}" ➔ "${qrParsed.cleanCode}" (Qty: ${qrParsed.extractedQuantity})`);
+        lastAutoJumpToQtyAtRef.current = Date.now();
+        playScanBeep();
+        setTimeout(() => quantityRef.current?.focus(), 20);
+        return;
+      }
     }
 
     const upper = val.trim().toUpperCase();
@@ -709,6 +766,8 @@ export default function OperatorWorkspace({
     setErrorMsg("");
     setAutoCorrectNotice("");
     setReferenceCode(selectedCode);
+    setScannedQrCode(selectedCode);
+    returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     if (selectedCode) {
       playScanBeep();
@@ -721,6 +780,9 @@ export default function OperatorWorkspace({
   // Handle Quantity Input
   const handleQuantityChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setQuantity(e.target.value);
+    if (opMode === "RETURN_S3") {
+      returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
   };
 
   // Handle Enter key on Quantity Input -> Submit automatically
@@ -817,6 +879,40 @@ export default function OperatorWorkspace({
       return;
     }
 
+    // Enforce single-box scan maximum per reference for operators (must scan box by box)
+    const maxQtyToCheck = Math.max(
+      expectedQtyVal,
+      !isNaN(actualQtyVal) && actualQtyVal > 0 ? actualQtyVal : 0
+    );
+    const boxLimitCheck = validateOperatorBoxScanQuantity(
+      finalCode,
+      maxQtyToCheck,
+      currentUser.role
+    );
+    if (!boxLimitCheck.allowed) {
+      const limitMsg =
+        boxLimitCheck.error ||
+        `Maximum scan limit per box for ${finalCode} is ${boxLimitCheck.maxQty} PCS. Please scan box by box.`;
+      setErrorMsg(limitMsg);
+      quantityRef.current?.focus();
+      quantityRef.current?.select();
+      playErrorBeep();
+      await Swal.fire({
+        icon: "warning",
+        title: "Box Scan Limit Exceeded",
+        html: `
+          <div style="text-align:left;font-size:13px;line-height:1.6;">
+            <p style="margin-bottom:8px;">Reference <strong style="font-family:monospace;">${finalCode}</strong> has a maximum of <strong>${boxLimitCheck.maxQty} PCS per box</strong>.</p>
+            <p style="margin-bottom:8px;color:#b91c1c;font-weight:700;">Attempted single scan: ${maxQtyToCheck} PCS</p>
+            <p style="color:#475569;">Please scan <strong>box by box</strong> (one box per scan).</p>
+          </div>
+        `,
+        confirmButtonText: "OK — Scan Box by Box",
+        confirmButtonColor: "#e11d48"
+      });
+      return;
+    }
+
     setSubmitting(true);
     try {
       const timestamp = new Date().toISOString();
@@ -849,13 +945,20 @@ export default function OperatorWorkspace({
             const currentStock1 = currentData.stock1 || 0;
             const currentStock2 = currentData.stock2 || 0;
             const currentStock3 = currentData.stock3 || 0;
+            const currentS2Dis = typeof currentData.stock2Disassembly === "number" ? currentData.stock2Disassembly : 0;
+            const currentS2Normal =
+              typeof currentData.stock2Normal === "number" &&
+              currentData.stock2Normal + currentS2Dis === currentStock2
+                ? currentData.stock2Normal
+                : currentStock2 - currentS2Dis;
 
-            if (returnQty > currentStock2) {
-              throw new Error(`Insufficient stock in Stock 2. Available: ${currentStock2} pcs, requested return: ${returnQty} pcs.`);
+            if (returnQty > currentS2Normal) {
+              throw new Error(`Insufficient Normal Stock 2. Available: ${currentS2Normal} pcs, requested return: ${returnQty} pcs.`);
             }
 
             const newStock1 = currentStock1 + returnQty;
-            const newStock2 = currentStock2 - returnQty;
+            const newStock2Normal = currentS2Normal - returnQty;
+            const newStock2 = newStock2Normal + currentS2Dis;
             const newTotal = newStock1 + newStock2 + currentStock3;
 
             const transId = `trans-ret-${Date.now()}`;
@@ -872,6 +975,12 @@ export default function OperatorWorkspace({
               difference: 0,
               operatorName: currentUser.fullName,
               timestamp: now,
+              stock1Before: currentStock1,
+              stock1After: newStock1,
+              stock2Before: currentStock2,
+              stock2After: newStock2,
+              stock3Before: currentStock3,
+              stock3After: currentStock3,
               notes: `Return from Stock 2 to Stock 1 (Not Touched). Qty: ${returnQty}`
             });
 
@@ -880,6 +989,8 @@ export default function OperatorWorkspace({
                 referenceCode: refData.code,
                 newStock1,
                 newStock2,
+                newStock2Normal,
+                newStock2Disassembly: currentS2Dis,
                 newStock3: currentStock3,
                 newTotal
               }]
@@ -890,16 +1001,29 @@ export default function OperatorWorkspace({
         playSuccessBeep();
         setSuccessMsg(`SUCCESS: Returned ${returnQty} pcs of ${refData.code} from Stock 2 back to Stock 1 (Not Touched).`);
       } else if (opMode === "RETURN_S3") {
-        // RETURN S3 => S1 MODE: Atomically return from Stock 3 back to Stock 1 via Protection Layer
-        const returnQty = actualQtyVal;
-        await executeProtectedReturnS3toS1(
-          refData.code,
-          returnQty,
-          currentUser.fullName
-        );
+        // RETURN S3 => UNWRAPPED S2 MODE: Atomically return from Stock 3 to Unwrapped S2 via Protection Layer
+        if (returnSubmittingRef.current) {
+          return;
+        }
+        returnSubmittingRef.current = true;
+        try {
+          const returnQty = actualQtyVal;
+          await executeProtectedReturnS3toUnwrappedS2({
+            reference: refData.code,
+            quantity: returnQty,
+            operatorName: currentUser.fullName,
+            operatorRole: currentUser.role,
+            rawQrCode: scannedQrCode || rawRef,
+            requestId: returnRequestIdRef.current
+          });
 
-        playSuccessBeep();
-        setSuccessMsg(`SUCCESS: Returned ${returnQty} pcs of ${refData.code} from Stock 3 back to Stock 1 (Not Touched).`);
+          returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          setScannedQrCode("");
+          playSuccessBeep();
+          setSuccessMsg(`SUCCESS: Returned ${returnQty} pcs of ${refData.code} from Stock 3 to Unwrapped S2.`);
+        } finally {
+          returnSubmittingRef.current = false;
+        }
       } else if (opMode === "INCOMPLETA") {
         // INCOMPLETA MODE: Remove directly from Stock 1 via Protection Layer
         const incompletQty = expectedQtyVal;
@@ -937,6 +1061,12 @@ export default function OperatorWorkspace({
               difference: -incompletQty,
               operatorName: currentUser.fullName,
               timestamp: now,
+              stock1Before: currentStock1,
+              stock1After: newStock1,
+              stock2Before: currentStock2,
+              stock2After: currentStock2,
+              stock3Before: currentStock3,
+              stock3After: currentStock3,
               notes: `Incompleta: removed ${incompletQty} pcs from Stock 1${optInvoice ? ` (Invoice: ${optInvoice})` : ""}`
             };
 
@@ -1040,6 +1170,7 @@ export default function OperatorWorkspace({
       
       // Clear scanned item fields
       setReferenceCode("");
+      setScannedQrCode("");
       setQuantity("");
       setActualQuantity("");
       setAutoCorrectNotice("");
@@ -1109,6 +1240,20 @@ export default function OperatorWorkspace({
     const res = resolveReference(cleanRef);
     if (!res) {
       setErrorMsg(`Reference "${cleanRef}" not found in master catalog.`);
+      playErrorBeep();
+      return;
+    }
+
+    const editLimitCheck = validateOperatorBoxScanQuantity(
+      res.match.code,
+      newQty,
+      currentUser.role
+    );
+    if (!editLimitCheck.allowed) {
+      setErrorMsg(
+        editLimitCheck.error ||
+          `Maximum box quantity for ${res.match.code} is ${editLimitCheck.maxQty} PCS per box.`
+      );
       playErrorBeep();
       return;
     }
@@ -1352,6 +1497,32 @@ export default function OperatorWorkspace({
     }
 
     if (parsed.kind === "complete_box" && parsed.reference && parsed.quantity) {
+      // Enforce single-box scan maximum per reference for operators (box-by-box verification)
+      const blindBoxLimitCheck = validateOperatorBoxScanQuantity(
+        parsed.reference.code,
+        parsed.quantity,
+        currentUser.role
+      );
+      if (!blindBoxLimitCheck.allowed) {
+        const errText =
+          blindBoxLimitCheck.error ||
+          `Box scan limit exceeded for ${parsed.reference.code}: max ${blindBoxLimitCheck.maxQty} PCS per box. Scan box by box.`;
+        setErrorMsg(errText);
+        setFlaggedScanNotices((prev) => [
+          {
+            id: `flg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            raw: parsed.rawBarcode || rawPayload.trim(),
+            message: errText,
+            at: new Date().toISOString()
+          },
+          ...prev.slice(0, 4)
+        ]);
+        setPendingBlindRef(null);
+        playErrorBeep();
+        setTimeout(() => blindScannerRef.current?.focus(), 20);
+        return;
+      }
+
       const safeInvSlug = selectedBlindInvoice.invoiceNumber
         .replace(/[\/\\]/g, "-")
         .replace(/\s+/g, "_");
@@ -1729,6 +1900,20 @@ export default function OperatorWorkspace({
       return;
     }
 
+    const pegadasEditLimitCheck = validateOperatorBoxScanQuantity(
+      res.match.code,
+      newQty,
+      currentUser.role
+    );
+    if (!pegadasEditLimitCheck.allowed) {
+      setErrorMsg(
+        pegadasEditLimitCheck.error ||
+          `Maximum box quantity for ${res.match.code} is ${pegadasEditLimitCheck.maxQty} PCS per box.`
+      );
+      playErrorBeep();
+      return;
+    }
+
     const updated = pegadasBatch.map(item => {
       if (item.id === itemId) {
         return {
@@ -1854,8 +2039,10 @@ export default function OperatorWorkspace({
   // Quick Action to Clear scan inputs (Start scan from zero)
   const handleClearInputs = () => {
     setReferenceCode("");
+    setScannedQrCode("");
     setQuantity("");
     setActualQuantity("");
+    returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     setErrorMsg("");
     setSuccessMsg("");
     setAutoCorrectNotice("");
@@ -1870,8 +2057,10 @@ export default function OperatorWorkspace({
   // Reset Everything
   const handleResetAll = () => {
     setReferenceCode("");
+    setScannedQrCode("");
     setQuantity("");
     setActualQuantity("");
+    returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     if (opMode === "INTAKE" || opMode === "INCOMPLETA") {
       setInvoiceNumber("");
       localStorage.removeItem("op_invoice");
@@ -1971,7 +2160,7 @@ export default function OperatorWorkspace({
                   : opMode === "RETURN"
                   ? "Return to Stock 1 (S2 => S1)"
                   : opMode === "RETURN_S3"
-                  ? "Return to Stock 1 (S3 => S1)"
+                  ? "Return to Unwrapped S2 (S3 => Unwrapped S2)"
                   : "Incompleta (Remove from Stock 1)"}
               </h3>
             </div>
@@ -2078,7 +2267,7 @@ export default function OperatorWorkspace({
             id="op-tab-return-s3"
           >
             <span>↩️</span>
-            <span className="truncate">Return S3 =&gt; S1</span>
+            <span className="truncate">Return S3 =&gt; Unwrapped S2</span>
           </button>
           <button
             type="button"
@@ -2908,7 +3097,7 @@ export default function OperatorWorkspace({
               <input
                 ref={referenceRef}
                 type="text"
-                placeholder="Scan barcode or enter code..."
+                placeholder={opMode === "RETURN_S3" ? "Scan QR code / barcode or enter code..." : "Scan barcode or enter code..."}
                 value={referenceCode}
                 onChange={handleReferenceChange}
                 onKeyDown={handleReferenceKeyDown}
@@ -2942,9 +3131,14 @@ export default function OperatorWorkspace({
                     </span>
                   )}
                   {opMode === "RETURN_S3" && (
-                    <span className="px-2 py-0.5 bg-indigo-100 border border-indigo-300 rounded-md text-[9px] font-bold uppercase tracking-wider text-indigo-900">
-                      S3: {matchedReference.stock3 || 0} pcs
-                    </span>
+                    <>
+                      <span className="px-2 py-0.5 bg-indigo-100 border border-indigo-300 rounded-md text-[9px] font-bold uppercase tracking-wider text-indigo-900">
+                        S3: {matchedReference.stock3 || 0} pcs
+                      </span>
+                      <span className="px-2 py-0.5 bg-purple-100 border border-purple-300 rounded-md text-[9px] font-bold uppercase tracking-wider text-purple-900">
+                        Unwrapped S2: {matchedReference.stock2Disassembly || 0} pcs
+                      </span>
+                    </>
                   )}
                   <span className="px-2 py-0.5 bg-emerald-200/60 rounded-md text-[9px] font-bold uppercase tracking-wider text-emerald-900">
                     {matchedReference.materialType}
@@ -2982,16 +3176,24 @@ export default function OperatorWorkspace({
           {/* QUANTITY FIELDS */}
           {opMode === "TRANSFER" ? (
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between gap-2">
                 <span>Quantity (PCS)</span>
-                <span className="text-[10px] text-amber-600 font-semibold font-mono">Stock 1 ➔ Stock 2</span>
+                <span className="flex items-center gap-1.5">
+                  {activeMaxBoxQty !== null && (
+                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-mono font-bold">
+                      MAX {activeMaxBoxQty} PCS / BOX
+                    </span>
+                  )}
+                  <span className="text-[10px] text-amber-600 font-semibold font-mono">Stock 1 ➔ Stock 2</span>
+                </span>
               </label>
               <input
                 ref={quantityRef}
                 type="number"
                 required
                 min="1"
-                placeholder="Quantity..."
+                max={currentUser.role === "operator" && activeMaxBoxQty !== null ? activeMaxBoxQty : undefined}
+                placeholder={activeMaxBoxQty !== null ? `Quantity (max ${activeMaxBoxQty} PCS/box)...` : "Quantity..."}
                 value={quantity}
                 onChange={handleQuantityChange}
                 onKeyDown={handleQuantityKeyDown}
@@ -3002,16 +3204,24 @@ export default function OperatorWorkspace({
             </div>
           ) : opMode === "RETURN" ? (
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between gap-2">
                 <span>Quantity (PCS)</span>
-                <span className="text-[10px] text-amber-600 font-semibold font-mono">Stock 2 ➔ Stock 1</span>
+                <span className="flex items-center gap-1.5">
+                  {activeMaxBoxQty !== null && (
+                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-mono font-bold">
+                      MAX {activeMaxBoxQty} PCS / BOX
+                    </span>
+                  )}
+                  <span className="text-[10px] text-amber-600 font-semibold font-mono">Stock 2 ➔ Stock 1</span>
+                </span>
               </label>
               <input
                 ref={quantityRef}
                 type="number"
                 required
                 min="1"
-                placeholder="Quantity..."
+                max={currentUser.role === "operator" && activeMaxBoxQty !== null ? activeMaxBoxQty : undefined}
+                placeholder={activeMaxBoxQty !== null ? `Quantity (max ${activeMaxBoxQty} PCS/box)...` : "Quantity..."}
                 value={quantity}
                 onChange={handleQuantityChange}
                 onKeyDown={handleQuantityKeyDown}
@@ -3022,16 +3232,24 @@ export default function OperatorWorkspace({
             </div>
           ) : opMode === "RETURN_S3" ? (
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between gap-2">
                 <span>Quantity (PCS)</span>
-                <span className="text-[10px] text-indigo-600 font-semibold font-mono">Stock 3 ➔ Stock 1</span>
+                <span className="flex items-center gap-1.5">
+                  {activeMaxBoxQty !== null && (
+                    <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-300 text-[10px] font-mono font-bold">
+                      MAX {activeMaxBoxQty} PCS / BOX
+                    </span>
+                  )}
+                  <span className="text-[10px] text-indigo-600 font-semibold font-mono">Stock 3 ➔ Unwrapped S2</span>
+                </span>
               </label>
               <input
                 ref={quantityRef}
                 type="number"
                 required
                 min="1"
-                placeholder="Quantity..."
+                max={currentUser.role === "operator" && activeMaxBoxQty !== null ? activeMaxBoxQty : undefined}
+                placeholder={activeMaxBoxQty !== null ? `Quantity (max ${activeMaxBoxQty} PCS/box)...` : "Quantity..."}
                 value={quantity}
                 onChange={handleQuantityChange}
                 onKeyDown={handleQuantityKeyDown}
@@ -3042,16 +3260,24 @@ export default function OperatorWorkspace({
             </div>
           ) : opMode === "INCOMPLETA" ? (
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between gap-2">
                 <span>Quantity (PCS)</span>
-                <span className="text-[10px] text-rose-600 font-bold font-mono">Deduct from Stock 1</span>
+                <span className="flex items-center gap-1.5">
+                  {activeMaxBoxQty !== null && (
+                    <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-mono font-bold">
+                      MAX {activeMaxBoxQty} PCS / BOX
+                    </span>
+                  )}
+                  <span className="text-[10px] text-rose-600 font-bold font-mono">Deduct from Stock 1</span>
+                </span>
               </label>
               <input
                 ref={quantityRef}
                 type="number"
                 required
                 min="1"
-                placeholder="Quantity to remove..."
+                max={currentUser.role === "operator" && activeMaxBoxQty !== null ? activeMaxBoxQty : undefined}
+                placeholder={activeMaxBoxQty !== null ? `Quantity to remove (max ${activeMaxBoxQty})...` : "Quantity to remove..."}
                 value={quantity}
                 onChange={handleQuantityChange}
                 onKeyDown={handleQuantityKeyDown}
@@ -3062,15 +3288,21 @@ export default function OperatorWorkspace({
             </div>
           ) : (
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
-                Quantity (PCS)
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between gap-2">
+                <span>Quantity (PCS)</span>
+                {activeMaxBoxQty !== null && (
+                  <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-300 text-[10px] font-mono font-bold">
+                    MAX {activeMaxBoxQty} PCS / BOX
+                  </span>
+                )}
               </label>
               <input
                 ref={quantityRef}
                 type="number"
                 required
                 min="1"
-                placeholder="Quantity..."
+                max={currentUser.role === "operator" && activeMaxBoxQty !== null ? activeMaxBoxQty : undefined}
+                placeholder={activeMaxBoxQty !== null ? `Quantity (max ${activeMaxBoxQty} PCS/box)...` : "Quantity..."}
                 value={quantity}
                 onChange={handleQuantityChange}
                 onKeyDown={handleQuantityKeyDown}
@@ -3132,7 +3364,7 @@ export default function OperatorWorkspace({
                     : opMode === "RETURN" 
                     ? "CONFIRM RETURN (S2 => S1)" 
                     : opMode === "RETURN_S3"
-                    ? "CONFIRM RETURN (S3 => S1)"
+                    ? "CONFIRM RETURN (S3 => UNWRAPPED S2)"
                     : "CONFIRM"}
                 </>
               )}

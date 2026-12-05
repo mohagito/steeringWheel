@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useMemo } from "react";
 import { ChevronDown, Check } from "lucide-react";
 
 export interface CustomSelectOption {
@@ -21,7 +21,7 @@ interface CustomSelectProps {
   icon?: React.ReactNode;
 }
 
-export const CustomSelect: React.FC<CustomSelectProps> = ({
+export const CustomSelect: React.FC<CustomSelectProps> = React.memo(({
   options = [],
   value,
   onChange,
@@ -35,9 +35,13 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const selectedOption = options.find((o) => o.value === value);
+  const selectedOption = useMemo(
+    () => options.find((o) => o.value === value),
+    [options, value]
+  );
 
   useEffect(() => {
+    if (!isOpen) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setIsOpen(false);
@@ -45,7 +49,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [isOpen]);
 
   const isSmall = size === "sm";
 
@@ -145,4 +149,4 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
       )}
     </div>
   );
-};
+});

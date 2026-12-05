@@ -28,7 +28,7 @@ export default function AdminWorkspace({
   onCleanDatabase,
   onAuditDatabase,
   onClearInvoices,
-  currentUser = { id: "admin", username: "admin", fullName: "Manager", role: "admin", pin: "0000" }
+  currentUser = { id: "admin", username: "admin", fullName: "Manager", role: "admin" }
 }: AdminWorkspaceProps) {
   const [isResetting, setIsResetting] = useState(false);
   const [isAuditing, setIsAuditing] = useState(false);
@@ -57,7 +57,7 @@ export default function AdminWorkspace({
     setEditFullName(u.fullName);
     setEditUsername(u.username);
     setEditRole(u.role);
-    setEditPin(u.pin);
+    setEditPin("");
     setShowEditPin(false);
   };
 
@@ -65,20 +65,21 @@ export default function AdminWorkspace({
     if (e) e.preventDefault();
     if (!editingUser) return;
 
-    if (!editFullName.trim() || !editUsername.trim() || !editPin.trim()) {
+    if (!editFullName.trim() || !editUsername.trim()) {
       Swal.fire({
         title: "Required Fields",
-        text: "Full Name, Username, and PIN cannot be empty.",
+        text: "Full Name and Username cannot be empty.",
         icon: "warning",
         confirmButtonColor: "#2563eb"
       });
       return;
     }
 
-    if (editPin.length !== 4 || isNaN(parseInt(editPin, 10))) {
+    const trimmedEditPin = editPin.trim();
+    if (trimmedEditPin !== "" && !/^\d{4}$/.test(trimmedEditPin)) {
       Swal.fire({
         title: "Invalid PIN",
-        text: "Access PIN must be a 4-digit number (e.g. 1234).",
+        text: "Access PIN must be exactly a 4-digit number (e.g. 1234), or left blank to keep the existing PIN.",
         icon: "warning",
         confirmButtonColor: "#2563eb"
       });
@@ -102,12 +103,15 @@ export default function AdminWorkspace({
     setEditLoading(true);
     try {
       if (onUpdateUser) {
-        await onUpdateUser(editingUser.id, {
+        const updatePayload: Partial<User> = {
           fullName: editFullName.trim(),
           username: editUsername.trim().toLowerCase(),
-          pin: editPin.trim(),
           role: editRole
-        });
+        };
+        if (trimmedEditPin !== "") {
+          updatePayload.pin = trimmedEditPin;
+        }
+        await onUpdateUser(editingUser.id, updatePayload);
       }
 
       await Swal.fire({
@@ -143,7 +147,7 @@ export default function AdminWorkspace({
       return;
     }
 
-    if (newPin.length !== 4 || isNaN(parseInt(newPin, 10))) {
+    if (!/^\d{4}$/.test(newPin.trim())) {
       setUserError("PIN must be exactly a 4-digit number.");
       return;
     }
@@ -468,7 +472,7 @@ export default function AdminWorkspace({
                     </div>
                     <div>
                       <span className="font-sans font-bold text-xs text-slate-900 block">{u.fullName}</span>
-                      <span className="text-[10px] text-slate-500 block mt-0.5">@{u.username} • PIN: {u.pin}</span>
+                      <span className="text-[10px] text-slate-500 block mt-0.5">@{u.username} • PIN: •••• (Protected)</span>
                     </div>
                   </div>
                   
@@ -576,7 +580,7 @@ export default function AdminWorkspace({
 
                 <div>
                   <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-                    4-Digit PIN
+                    New 4-Digit PIN (Optional)
                   </label>
                   <div className="relative">
                     <input
@@ -586,7 +590,7 @@ export default function AdminWorkspace({
                       id="edit-user-pin-input"
                       onChange={(e) => setEditPin(e.target.value)}
                       className="w-full px-3 py-2 pr-8 bg-slate-50 border border-slate-200 rounded-xl font-mono text-center tracking-widest font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
-                      placeholder="e.g. 1234"
+                      placeholder="Leave blank to keep"
                     />
                     <button
                       type="button"

@@ -37,12 +37,36 @@ export interface CasablancaDateTimeParts {
   second: string;
 }
 
+// Bounded hot caches prevent repeated Date / Intl.DateTimeFormat.formatToParts allocations
+// across thousands of table rows and O(N log N) Firestore snapshot sorts.
+const MAX_TIME_CACHE_SIZE = 4000;
+const parsedStringMsCache = new Map<string, number | null>();
+const casablancaPartsCache = new Map<number, CasablancaDateTimeParts>();
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V) {
+  if (cache.size >= MAX_TIME_CACHE_SIZE) {
+    // Evict oldest quarter to avoid thrashing
+    const evictCount = Math.floor(MAX_TIME_CACHE_SIZE / 4);
+    let removed = 0;
+    for (const k of cache.keys()) {
+      cache.delete(k);
+      if (++removed >= evictCount) break;
+    }
+  }
+  cache.set(key, value);
+}
+
 /**
  * Extracts date and time components strictly according to Africa/Casablanca timezone.
  */
 export function getCasablancaParts(input?: any): CasablancaDateTimeParts | null {
   const ms = input !== undefined ? parseTimestampMs(input) : Date.now();
   if (ms === null) return null;
+
+  // Format precision is seconds — bucket by whole second for high cache hit rate
+  const secondKey = Math.floor(ms / 1000);
+  const cached = casablancaPartsCache.get(secondKey);
+  if (cached) return cached;
 
   try {
     const parts = casablancaFormatter.formatToParts(new Date(ms));
@@ -63,7 +87,9 @@ export function getCasablancaParts(input?: any): CasablancaDateTimeParts | null 
       else if (p.type === "second") second = p.value;
     }
 
-    return { day, month, year, hour, minute, second };
+    const result: CasablancaDateTimeParts = { day, month, year, hour, minute, second };
+    setBoundedCache(casablancaPartsCache, secondKey, result);
+    return result;
   } catch (err) {
     console.error("Error formatting date in Africa/Casablanca:", err);
     // Safe fallback using UTC if Intl fails in rare environment
@@ -93,6 +119,42 @@ export const getServerTimestamp = () => serverTimestamp();
 export function parseTimestampMs(input: any): number | null {
   if (input === null || input === undefined || input === "") return null;
 
+  // Fast path for string inputs (most normalized state fields are ISO strings)
+  if (typeof input === "string") {
+    const cached = parsedStringMsCache.get(input);
+    if (cached !== undefined) return cached;
+
+    const trimmed = input.trim();
+    if (!trimmed) {
+      setBoundedCache(parsedStringMsCache, input, null);
+      return null;
+    }
+
+    let parsed: number | null = null;
+    // Numeric string epoch
+    if (/^\d{10,13}$/.test(trimmed)) {
+      const num = Number(trimmed);
+      parsed = num < 10000000000 ? num * 1000 : num;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      // YYYY-MM-DD date string
+      const t = Date.parse(trimmed + "T00:00:00Z");
+      parsed = isNaN(t) ? null : t;
+    } else {
+      const t = Date.parse(trimmed);
+      parsed = isNaN(t) ? null : t;
+    }
+
+    setBoundedCache(parsedStringMsCache, input, parsed);
+    return parsed;
+  }
+
+  // Epoch number (ms or seconds)
+  if (typeof input === "number") {
+    if (isNaN(input)) return null;
+    // Heuristic: if less than 10 billion, it's seconds, convert to ms
+    return input < 10000000000 ? input * 1000 : input;
+  }
+
   // Firestore Timestamp with .toMillis()
   if (typeof input === "object" && typeof input.toMillis === "function") {
     return input.toMillis();
@@ -111,35 +173,6 @@ export function parseTimestampMs(input: any): number | null {
   // JS Date instance
   if (input instanceof Date) {
     const t = input.getTime();
-    return isNaN(t) ? null : t;
-  }
-
-  // Epoch number (ms or seconds)
-  if (typeof input === "number") {
-    if (isNaN(input)) return null;
-    // Heuristic: if less than 10 billion, it's seconds, convert to ms
-    return input < 10000000000 ? input * 1000 : input;
-  }
-
-  // String parsing
-  if (typeof input === "string") {
-    const trimmed = input.trim();
-    if (!trimmed) return null;
-
-    // Numeric string epoch
-    if (/^\d{10,13}$/.test(trimmed)) {
-      const num = Number(trimmed);
-      return num < 10000000000 ? num * 1000 : num;
-    }
-
-    // YYYY-MM-DD date string
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-      const d = new Date(trimmed + "T00:00:00Z");
-      return isNaN(d.getTime()) ? null : d.getTime();
-    }
-
-    const d = new Date(trimmed);
-    const t = d.getTime();
     return isNaN(t) ? null : t;
   }
 

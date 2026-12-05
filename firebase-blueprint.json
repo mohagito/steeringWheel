@@ -35,15 +35,32 @@
     },
     "User": {
       "title": "User",
-      "description": "System user with specific permissions and roles",
+      "description": "Public non-secret user profile (PIN hashes and salts live exclusively in server-only auth_credentials)",
       "type": "object",
       "properties": {
         "username": { "type": "string", "description": "Unique username" },
         "fullName": { "type": "string", "description": "User's full name" },
-        "role": { "type": "string", "enum": ["operator", "supervisor", "admin"], "description": "Access control role" },
-        "pin": { "type": "string", "description": "4-digit numeric PIN for touchscreen authentication" }
+        "role": { "type": "string", "enum": ["operator", "supervisor", "admin"], "description": "Access control role" }
       },
-      "required": ["username", "fullName", "role", "pin"]
+      "required": ["username", "fullName", "role"]
+    },
+    "AuthCredential": {
+      "title": "AuthCredential",
+      "description": "Server-only scrypt PIN hash, random per-user salt, and account state (Admin SDK only; strictly denied to clients)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Authoritative Firebase Auth UID and user profile document ID" },
+        "username": { "type": "string", "description": "Normalized lowercase username" },
+        "fullName": { "type": "string", "description": "Display name" },
+        "role": { "type": "string", "enum": ["operator", "supervisor", "admin"], "description": "Authoritative RBAC role synced to Firebase Custom Claims" },
+        "pinHash": { "type": "string", "description": "Hex-encoded scrypt-v1 derived key" },
+        "pinSalt": { "type": "string", "description": "Hex-encoded 16-byte random per-user salt" },
+        "hashAlgo": { "type": "string", "enum": ["scrypt-v1"], "description": "PIN hashing algorithm identifier" },
+        "disabled": { "type": "boolean", "description": "Whether account login is disabled" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "description": "Last update timestamp" }
+      },
+      "required": ["uid", "username", "fullName", "role", "pinHash", "pinSalt", "hashAlgo"]
     },
     "Reference": {
       "title": "Reference",
@@ -270,9 +287,9 @@
         "invoiceId": { "type": "string", "description": "Linked MeshExcelInvoice ID" },
         "invoiceNumber": { "type": "string", "description": "Invoice number" },
         "fileFingerprint": { "type": "string", "description": "SHA-256 hex digest" },
-        "lockType": { "type": "string", "enum": ["invoice_supplier", "invoice_number", "file_fingerprint", "stock_approval", "stock_ref_post"], "description": "Lock dimension" }
+        "lockType": { "type": "string", "enum": ["invoice_supplier", "invoice_number", "file_fingerprint", "stock_approval", "stock_ref_post", "post_scan_edit"], "description": "Lock dimension" }
       },
-      "required": ["invoiceId", "invoiceNumber", "fileFingerprint", "lockType"]
+      "required": ["invoiceId", "lockType"]
     }
   },
   "firestore": {
@@ -346,7 +363,11 @@
     },
     "/mesh_excel_post_locks/{lockId}": {
       "schema": "MeshExcelPostLock",
-      "description": "Create-only atomic duplicate-posting locks for Excel Mesh Incoming"
+      "description": "Create-only atomic duplicate-posting and post-scan edit idempotency locks for Excel Mesh Incoming"
+    },
+    "/auth_credentials/{userId}": {
+      "schema": "AuthCredential",
+      "description": "Server-only scrypt PIN hashes & salts (strictly inaccessible to clients; Admin SDK only)"
     }
   }
 }

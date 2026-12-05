@@ -11,7 +11,8 @@ import {
   serverTimestamp,
   query,
   where,
-  orderBy
+  orderBy,
+  writeBatch
 } from "firebase/firestore";
 import { db } from "../firebase";
 import {
@@ -22,8 +23,28 @@ import {
   BezelInvoice
 } from "../types";
 
-// In-Memory Idempotency & Duplicate Guard (Window: 5 seconds)
+// In-Memory Idempotency & In-Flight Concurrency Guard (Window: 5 seconds)
 const bezelDuplicateGuard = new Map<string, number>();
+const inFlightBezelOps = new Set<string>();
+
+function acquireBezelOpLock(key: string): void {
+  if (inFlightBezelOps.has(key)) {
+    throw new Error("This Bezel operation is already being processed. Please wait.");
+  }
+  const now = Date.now();
+  const lastTime = bezelDuplicateGuard.get(key);
+  if (lastTime && now - lastTime < 5000) {
+    throw new Error("Duplicate operation detected. Please wait a moment.");
+  }
+  inFlightBezelOps.add(key);
+}
+
+function releaseBezelOpLock(key: string, succeeded: boolean): void {
+  inFlightBezelOps.delete(key);
+  if (succeeded) {
+    bezelDuplicateGuard.set(key, Date.now());
+  }
+}
 
 function checkAndSetIdempotency(key: string): void {
   const now = Date.now();
@@ -244,10 +265,10 @@ export async function executeBezelNewTruck(params: {
   const operationsCreated: BezelOperation[] = [];
 
   await runTransaction(db, async (transaction) => {
-    // 1. Group deltas by reference
+    // 1. Group deltas by normalized uppercase reference
     const refMap = new Map<string, { delta1: number; delta2: number }>();
     for (const item of params.items) {
-      const refCode = item.reference.trim();
+      const refCode = item.reference.trim().toUpperCase();
       const cur = refMap.get(refCode) || { delta1: 0, delta2: 0 };
       if (item.destinationStock === "STOCK 1") {
         cur.delta1 += Number(item.quantity);
@@ -284,7 +305,7 @@ export async function executeBezelNewTruck(params: {
 
     // 3. Compute new stock levels and record operations
     for (const item of params.items) {
-      const refCode = item.reference.trim();
+      const refCode = item.reference.trim().toUpperCase();
       const entry = refDocs.get(refCode)!;
       const curRef = entry.data;
 
@@ -352,7 +373,7 @@ export async function executeBezelNewTruck(params: {
     const invoiceDocRef = doc(db, "bezel_invoices", invoiceId);
 
     const totalQty = params.items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
-    const uniqueRefs = Array.from(new Set(params.items.map(it => it.reference.trim())));
+    const uniqueRefs = Array.from(new Set(params.items.map(it => it.reference.trim().toUpperCase())));
 
     const invoiceData: BezelInvoice = {
       id: invoiceId,
@@ -363,7 +384,7 @@ export async function executeBezelNewTruck(params: {
       shift: (params as any).shift || "SHIFT A",
       items: params.items.map((it, idx) => ({
         id: `it-${idx + 1}-${Date.now()}`,
-        reference: it.reference.trim(),
+        reference: it.reference.trim().toUpperCase(),
         quantity: Number(it.quantity) || 0,
         destinationStock: it.destinationStock,
         operationId: operationsCreated[idx]?.id
@@ -399,18 +420,20 @@ export async function executeBezelAssemblage(params: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; operation: BezelOperation }> {
-  const refCode = params.reference.trim();
+  const refCode = params.reference.trim().toUpperCase();
   const qty = Number(params.quantity);
 
   if (!refCode) throw new Error("Reference code is required.");
-  if (isNaN(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
+  if (!Number.isFinite(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
 
-  const key = params.idempotencyKey || `asm-${refCode}-${qty}-${Date.now()}`;
-  checkAndSetIdempotency(key);
+  const key = params.idempotencyKey || `asm-${refCode}-${qty}-${(params.operatorName || "").trim().toLowerCase()}`;
+  acquireBezelOpLock(key);
 
   const nowIso = new Date().toISOString();
   let createdOp: BezelOperation | null = null;
+  let succeeded = false;
 
+  try {
   await runTransaction(db, async (transaction) => {
     const docRef = doc(db, "bezel_references", refCode);
     const snap = await transaction.get(docRef);
@@ -470,8 +493,11 @@ export async function executeBezelAssemblage(params: {
 
     createdOp = opRecord;
   });
-
+  succeeded = true;
   return { success: true, operation: createdOp! };
+  } finally {
+    releaseBezelOpLock(key, succeeded);
+  }
 }
 
 /**
@@ -490,18 +516,20 @@ export async function executeBezelDelivery(params: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; operation: BezelOperation }> {
-  const refCode = params.reference.trim();
+  const refCode = params.reference.trim().toUpperCase();
   const qty = Number(params.quantity);
 
   if (!refCode) throw new Error("Reference code is required.");
-  if (isNaN(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
+  if (!Number.isFinite(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
 
-  const key = params.idempotencyKey || `del-${refCode}-${qty}-${Date.now()}`;
-  checkAndSetIdempotency(key);
+  const key = params.idempotencyKey || `del-${refCode}-${qty}-${(params.invoiceNumber || "").trim().toUpperCase()}-${(params.operatorName || "").trim().toLowerCase()}`;
+  acquireBezelOpLock(key);
 
   const nowIso = new Date().toISOString();
   let createdOp: BezelOperation | null = null;
+  let succeeded = false;
 
+  try {
   await runTransaction(db, async (transaction) => {
     const docRef = doc(db, "bezel_references", refCode);
     const snap = await transaction.get(docRef);
@@ -560,8 +588,11 @@ export async function executeBezelDelivery(params: {
 
     createdOp = opRecord;
   });
-
+  succeeded = true;
   return { success: true, operation: createdOp! };
+  } finally {
+    releaseBezelOpLock(key, succeeded);
+  }
 }
 
 export interface BezelBatchDeliveryItem {
@@ -595,11 +626,14 @@ export async function executeBezelBatchDelivery(params: {
   }
 
   const cleanInvoice = params.invoiceNumber?.trim().toUpperCase() || `BZ-DEL-${Date.now().toString().slice(-6)}`;
-  const key = params.idempotencyKey || `bz-del-batch-${cleanInvoice}-${Date.now()}`;
-  checkAndSetIdempotency(key);
+  const itemsFingerprint = params.items.map(it => `${it.reference.trim().toUpperCase()}:${Number(it.quantity) || 0}`).join(",");
+  const key = params.idempotencyKey || `bz-del-batch-${cleanInvoice}-${itemsFingerprint}`;
+  acquireBezelOpLock(key);
 
   const nowIso = new Date().toISOString();
   const operationsCreated: BezelOperation[] = [];
+  let succeeded = false;
+  try {
 
   // Group total quantities requested by bezel reference
   const refTotals = new Map<string, number>();
@@ -704,12 +738,16 @@ export async function executeBezelBatchDelivery(params: {
     invoiceId = cleanInvoice;
   });
 
+  succeeded = true;
   return {
     success: true,
     totalQuantity: operationsCreated.reduce((sum, op) => sum + op.quantity, 0),
     operations: operationsCreated,
     invoiceId
   };
+  } finally {
+    releaseBezelOpLock(key, succeeded);
+  }
 }
 
 /**
@@ -727,18 +765,20 @@ export async function executeBezelReturn(params: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; operation: BezelOperation }> {
-  const refCode = params.reference.trim();
+  const refCode = params.reference.trim().toUpperCase();
   const qty = Number(params.quantity);
 
   if (!refCode) throw new Error("Reference code is required.");
-  if (isNaN(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
+  if (!Number.isFinite(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
 
-  const key = params.idempotencyKey || `ret-${refCode}-${qty}-${Date.now()}`;
-  checkAndSetIdempotency(key);
+  const key = params.idempotencyKey || `ret-${refCode}-${qty}-${(params.operatorName || "").trim().toLowerCase()}`;
+  acquireBezelOpLock(key);
 
   const nowIso = new Date().toISOString();
   let createdOp: BezelOperation | null = null;
+  let succeeded = false;
 
+  try {
   await runTransaction(db, async (transaction) => {
     const docRef = doc(db, "bezel_references", refCode);
     const snap = await transaction.get(docRef);
@@ -798,8 +838,11 @@ export async function executeBezelReturn(params: {
 
     createdOp = opRecord;
   });
-
+  succeeded = true;
   return { success: true, operation: createdOp! };
+  } finally {
+    releaseBezelOpLock(key, succeeded);
+  }
 }
 
 /**
@@ -820,21 +863,23 @@ export async function executeBezelScrap(params: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; operation: BezelOperation }> {
-  const refCode = params.reference.trim();
+  const refCode = params.reference.trim().toUpperCase();
   const qty = Number(params.quantity);
 
   if (!refCode) throw new Error("Reference code is required.");
-  if (isNaN(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
+  if (!Number.isFinite(qty) || qty <= 0) throw new Error("Quantity must be greater than zero.");
   if (params.sourceStock !== "STOCK 1" && params.sourceStock !== "STOCK 2") {
     throw new Error("Must explicitly specify source stock as STOCK 1 or STOCK 2.");
   }
 
-  const key = params.idempotencyKey || `scr-${refCode}-${params.sourceStock}-${qty}-${Date.now()}`;
-  checkAndSetIdempotency(key);
+  const key = params.idempotencyKey || `scr-${refCode}-${params.sourceStock}-${qty}-${(params.operatorName || "").trim().toLowerCase()}`;
+  acquireBezelOpLock(key);
 
   const nowIso = new Date().toISOString();
   let createdOp: BezelOperation | null = null;
+  let succeeded = false;
 
+  try {
   await runTransaction(db, async (transaction) => {
     const docRef = doc(db, "bezel_references", refCode);
     const snap = await transaction.get(docRef);
@@ -906,8 +951,11 @@ export async function executeBezelScrap(params: {
 
     createdOp = opRecord;
   });
-
+  succeeded = true;
   return { success: true, operation: createdOp! };
+  } finally {
+    releaseBezelOpLock(key, succeeded);
+  }
 }
 
 /**
@@ -929,10 +977,6 @@ export async function createBezelReference(params: {
   const nowIso = new Date().toISOString();
 
   const docRef = doc(db, "bezel_references", code);
-  const snap = await getDoc(docRef);
-  if (snap.exists()) {
-    throw new Error(`Bezel Reference "${code}" already exists.`);
-  }
 
   const newRef: BezelReference = {
     id: code,
@@ -948,35 +992,42 @@ export async function createBezelReference(params: {
     createdBy: params.operatorName
   };
 
-  await setDoc(docRef, cleanData({
-    ...newRef,
-    serverTimestamp: serverTimestamp()
-  }));
+  await runTransaction(db, async (transaction) => {
+    const snap = await transaction.get(docRef);
+    if (snap.exists()) {
+      throw new Error(`Bezel Reference "${code}" already exists.`);
+    }
 
-  // If initial stocks were provided, also record an intake operation for traceability
-  if (s1 > 0 || s2 > 0) {
-    const opId = generateBezelOpId("bz-init");
-    const opDoc = doc(db, "bezel_operations", opId);
-    const opRecord: BezelOperation = {
-      id: opId,
-      operationType: "NEW_TRUCK",
-      reference: code,
-      quantity: s1 + s2,
-      destinationStock: s1 > 0 && s2 > 0 ? "STOCK 1" : s1 > 0 ? "STOCK 1" : "STOCK 2",
-      notes: "Initial reference setup stock",
-      operatorName: params.operatorName,
-      timestamp: nowIso,
-      stock1Before: 0,
-      stock1After: s1,
-      stock2Before: 0,
-      stock2After: s2,
-      status: "completed"
-    };
-    await setDoc(opDoc, cleanData({
-      ...opRecord,
+    transaction.set(docRef, cleanData({
+      ...newRef,
       serverTimestamp: serverTimestamp()
     }));
-  }
+
+    // If initial stocks were provided, record atomic intake operation(s) for traceability
+    if (s1 > 0 || s2 > 0) {
+      const opId = generateBezelOpId("bz-init");
+      const opDoc = doc(db, "bezel_operations", opId);
+      const opRecord: BezelOperation = {
+        id: opId,
+        operationType: "NEW_TRUCK",
+        reference: code,
+        quantity: s1 + s2,
+        destinationStock: s1 > 0 && s2 > 0 ? "STOCK 1" : s1 > 0 ? "STOCK 1" : "STOCK 2",
+        notes: "Initial reference setup stock",
+        operatorName: params.operatorName,
+        timestamp: nowIso,
+        stock1Before: 0,
+        stock1After: s1,
+        stock2Before: 0,
+        stock2After: s2,
+        status: "completed"
+      };
+      transaction.set(opDoc, cleanData({
+        ...opRecord,
+        serverTimestamp: serverTimestamp()
+      }));
+    }
+  });
 
   return newRef;
 }
@@ -1258,8 +1309,12 @@ export async function deleteBezelInvoice(invoiceId: string): Promise<void> {
 
 export async function clearAllBezelInvoices(): Promise<void> {
   const snap = await getDocs(collection(db, "bezel_invoices"));
-  for (const d of snap.docs) {
-    await deleteDoc(d.ref);
+  const docs = snap.docs;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < docs.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    docs.slice(i, i + CHUNK_SIZE).forEach((d) => batch.delete(d.ref));
+    await batch.commit();
   }
 }
 
@@ -1309,14 +1364,23 @@ export async function deleteBezelOperation(params: {
       switch (opData.operationType) {
         case "NEW_TRUCK":
           if (opData.destinationStock === "STOCK 1") {
-            s1 = Math.max(0, s1 - qty);
+            if (s1 < qty) {
+              throw new Error(`Cannot delete intake: Stock 1 for ${opData.reference} (${s1}) is lower than ${qty}. Material was already consumed.`);
+            }
+            s1 -= qty;
           } else {
-            s2 = Math.max(0, s2 - qty);
+            if (s2 < qty) {
+              throw new Error(`Cannot delete intake: Stock 2 for ${opData.reference} (${s2}) is lower than ${qty}. Material was already consumed.`);
+            }
+            s2 -= qty;
           }
           break;
 
         case "BEZEL_ASSEMBLAGE":
-          s2 = Math.max(0, s2 - qty);
+          if (s2 < qty) {
+            throw new Error(`Cannot delete assemblage: Stock 2 for ${opData.reference} (${s2}) is lower than ${qty}. Assembled bezels were already dispatched.`);
+          }
+          s2 -= qty;
           s1 += qty;
           break;
 
@@ -1325,7 +1389,10 @@ export async function deleteBezelOperation(params: {
           break;
 
         case "BEZEL_RETURN":
-          s1 = Math.max(0, s1 - qty);
+          if (s1 < qty) {
+            throw new Error(`Cannot delete return: Stock 1 for ${opData.reference} (${s1}) is lower than ${qty}. Returned bezels were already consumed.`);
+          }
+          s1 -= qty;
           s2 += qty;
           break;
 
@@ -1492,8 +1559,11 @@ export async function editBezelOperation(params: EditBezelOperationParams): Prom
           break;
       }
 
-      s1 = Math.max(0, s1);
-      s2 = Math.max(0, s2);
+      if (s1 < 0 || s2 < 0) {
+        throw new Error(
+          `Cannot edit operation: resulting stock for ${oldRefCode} would be negative (Stock 1: ${s1}, Stock 2: ${s2}). Subsequent operations already consumed part of this stock.`
+        );
+      }
 
       transaction.update(refDocRef, cleanData({
         stock1: s1,
@@ -1586,10 +1656,16 @@ export async function editBezelOperation(params: EditBezelOperationParams): Prom
           break;
       }
 
-      oldS1 = Math.max(0, oldS1);
-      oldS2 = Math.max(0, oldS2);
-      newS1 = Math.max(0, newS1);
-      newS2 = Math.max(0, newS2);
+      if (oldS1 < 0 || oldS2 < 0) {
+        throw new Error(
+          `Cannot move operation from ${oldRefCode}: reverting original quantity would make stock negative (Stock 1: ${oldS1}, Stock 2: ${oldS2}).`
+        );
+      }
+      if (newS1 < 0 || newS2 < 0) {
+        throw new Error(
+          `Cannot apply operation to ${newRefCode}: resulting stock would be negative (Stock 1: ${newS1}, Stock 2: ${newS2}).`
+        );
+      }
 
       transaction.update(oldRefDocRef, cleanData({
         stock1: oldS1,

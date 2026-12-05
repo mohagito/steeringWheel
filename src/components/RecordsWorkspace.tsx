@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useDeferredValue, useEffect } from "react";
 import { InventoryTransaction, ReceivingInvoice, Reference, User } from "../types";
 import { 
   formatSystemTime,
@@ -49,7 +49,14 @@ export default function RecordsWorkspace({
   const [operatorFilter, setOperatorFilter] = useState<string>("ALL");
   const [timeFilter, setTimeFilter] = useState<TimeFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
+  const [visibleLimit, setVisibleLimit] = useState<number>(100);
+
+  // Reset pagination when filters change so user sees the top results instantly
+  useEffect(() => {
+    setVisibleLimit(100);
+  }, [categoryFilter, operatorFilter, timeFilter, deferredSearchQuery, viewMode]);
 
   // Selected movement for detailed inspection modal
   const [selectedTx, setSelectedTx] = useState<InventoryTransaction | null>(null);
@@ -298,8 +305,8 @@ export default function RecordsWorkspace({
       }
 
       // 4. Search query
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
+      if (deferredSearchQuery.trim()) {
+        const q = deferredSearchQuery.toLowerCase().trim();
         const refObj = refMap.get((tx.reference || "").toUpperCase());
         const matchRef = (tx.reference || "").toLowerCase().includes(q);
         const matchDesc = refObj?.description?.toLowerCase().includes(q) || false;
@@ -316,7 +323,12 @@ export default function RecordsWorkspace({
 
       return true;
     }).sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
-  }, [transactions, categoryFilter, operatorFilter, timeFilter, searchQuery, refMap]);
+  }, [transactions, categoryFilter, operatorFilter, timeFilter, deferredSearchQuery, refMap]);
+
+  const visibleTransactions = useMemo(
+    () => filteredTransactions.slice(0, visibleLimit),
+    [filteredTransactions, visibleLimit]
+  );
 
   // High-level KPI aggregates based on current operator & time filter (ignoring category tab so tabs reflect real volume)
   const stats = useMemo(() => {
@@ -436,15 +448,29 @@ export default function RecordsWorkspace({
           qtyColor: "text-sky-700",
           prefix: "→"
         };
-      case "return":
+      case "return": {
+        const upType = (tx.movementType || "").toUpperCase();
+        const upStock = (tx.stock || "").toUpperCase();
+        const isS3ToUnwrappedS2 =
+          upType.includes("UNWRAPPED S2") ||
+          upStock.includes("UNWRAPPED S2") ||
+          (tx.operationType || "").toUpperCase() === "RETURN_S3_TO_UNWRAPPED_S2";
+        const isLegacyS3ToS1 = upType === "RETURN S3->S1" || upStock === "STOCK 3 -> STOCK 1";
         return {
-          badgeBg: "bg-amber-50 text-amber-700 border-amber-300",
-          icon: <RotateCcw className="w-4 h-4 text-amber-600 shrink-0" />,
-          label: "STOCK RETURN (S2 ➔ S1)",
-          accentColor: "border-l-amber-500",
-          qtyColor: "text-amber-700",
+          badgeBg: isS3ToUnwrappedS2
+            ? "bg-indigo-50 text-indigo-700 border-indigo-300"
+            : "bg-amber-50 text-amber-700 border-amber-300",
+          icon: <RotateCcw className={`w-4 h-4 shrink-0 ${isS3ToUnwrappedS2 ? "text-indigo-600" : "text-amber-600"}`} />,
+          label: isS3ToUnwrappedS2
+            ? "STOCK RETURN (S3 ➔ UNWRAPPED S2)"
+            : isLegacyS3ToS1
+            ? "STOCK RETURN (S3 ➔ S1)"
+            : "STOCK RETURN (S2 ➔ S1)",
+          accentColor: isS3ToUnwrappedS2 ? "border-l-indigo-500" : "border-l-amber-500",
+          qtyColor: isS3ToUnwrappedS2 ? "text-indigo-700" : "text-amber-700",
           prefix: "↩"
         };
+      }
       case "delivery": {
         const isPrecosido = (tx.deliveryType || "").toUpperCase() === "PRECOSIDO" || 
                             (tx.notes || "").toUpperCase().includes("PRECOSIDO") || 
@@ -701,7 +727,7 @@ export default function RecordsWorkspace({
       ) : viewMode === "timeline" ? (
         /* TIMELINE STREAM VIEW */
         <div className="space-y-3" id="records-timeline-container">
-          {filteredTransactions.map((tx, idx) => {
+          {visibleTransactions.map((tx, idx) => {
             const cat = getMovementCategory(tx);
             const cfg = getBadgeConfig(cat, tx);
             const refObj = refMap.get((tx.reference || "").toUpperCase());
@@ -806,6 +832,24 @@ export default function RecordsWorkspace({
               </div>
             );
           })}
+          {filteredTransactions.length > visibleLimit && (
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((prev) => prev + 100)}
+                className="px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold shadow-2xs transition-all cursor-pointer"
+              >
+                Show 100 more ({filteredTransactions.length - visibleLimit} remaining)
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(filteredTransactions.length)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer"
+              >
+                Show all ({filteredTransactions.length})
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         /* DENSE INDUSTRIAL DATA TABLE VIEW */
@@ -826,7 +870,7 @@ export default function RecordsWorkspace({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredTransactions.map((tx, idx) => {
+                {visibleTransactions.map((tx, idx) => {
                   const cat = getMovementCategory(tx);
                   const cfg = getBadgeConfig(cat, tx);
                   const refObj = refMap.get((tx.reference || "").toUpperCase());
@@ -924,6 +968,29 @@ export default function RecordsWorkspace({
               </tbody>
             </table>
           </div>
+          {filteredTransactions.length > visibleLimit && (
+            <div className="flex items-center justify-between px-4 py-3 bg-slate-50 border-t border-slate-200">
+              <span className="text-xs font-mono text-slate-500">
+                Showing {visibleTransactions.length} of {filteredTransactions.length} records
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + 100)}
+                  className="px-3.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer"
+                >
+                  Load 100 more
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit(filteredTransactions.length)}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold transition-all cursor-pointer"
+                >
+                  Show all
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

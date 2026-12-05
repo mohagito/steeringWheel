@@ -2,131 +2,235 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // =========================================================================
+    // AUTHENTICATION & AUTHORIZATION HELPERS (FIREBASE CUSTOM CLAIMS)
+    // =========================================================================
+    function isAuthenticated() {
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() > 0;
+    }
+
+    function hasValidRole() {
+      return isAuthenticated()
+        && request.auth.token.role in ['admin', 'supervisor', 'operator'];
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && request.auth.token.role == 'admin';
+    }
+
+    function isSupervisorOrAdmin() {
+      return isAuthenticated() && request.auth.token.role in ['admin', 'supervisor'];
+    }
+
+    function isOperatorOrHigher() {
+      return hasValidRole();
+    }
+
+    function isOwnUserDoc(userId) {
+      return isAuthenticated()
+        && (request.auth.uid == userId || request.auth.token.appUserId == userId);
+    }
+
     // Helper functions for data integrity & defense
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128;
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.:-]+$');
     }
 
-    // Users Collection: Authentication & user profiles
+    function isNonNegativeNumber(val) {
+      return val is number && val >= 0;
+    }
+
+    function hasNonNegativeReferenceStock(data) {
+      return (!('stock1' in data) || isNonNegativeNumber(data.stock1))
+        && (!('stock2' in data) || isNonNegativeNumber(data.stock2))
+        && (!('stock2Normal' in data) || isNonNegativeNumber(data.stock2Normal))
+        && (!('stock2Disassembly' in data) || isNonNegativeNumber(data.stock2Disassembly))
+        && (!('stock3' in data) || isNonNegativeNumber(data.stock3))
+        && (!('currentStock' in data) || isNonNegativeNumber(data.currentStock));
+    }
+
+    function hasNonNegativeBezelStock(data) {
+      return (!('stock1' in data) || isNonNegativeNumber(data.stock1))
+        && (!('stock2' in data) || isNonNegativeNumber(data.stock2))
+        && (!('totalStock' in data) || isNonNegativeNumber(data.totalStock));
+    }
+
+    // =========================================================================
+    // SERVER-ONLY CREDENTIALS & USER PROFILES
+    // =========================================================================
+
+    // Server-only credential hashes & salts (Admin SDK ONLY; zero client access)
+    match /auth_credentials/{userId} {
+      allow read, write: if false;
+    }
+
+    // Users Collection: Read-only from clients; ALL mutations via authenticated server Admin API
     match /users/{userId} {
-      allow read: if true;
-      allow create, update: if isValidId(userId) && request.resource.data.role in ['admin', 'supervisor', 'operator'];
-      allow delete: if isValidId(userId);
+      allow get: if isAdmin() || isOwnUserDoc(userId);
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
     }
 
-    // References: Catalog records
+    // =========================================================================
+    // INVENTORY CATALOG & OPERATIONAL COLLECTIONS
+    // =========================================================================
+
+    // References: Catalog records (non-negative stock invariants enforced)
     match /references/{referenceId} {
-      allow read: if true;
-      allow create, update: if isValidId(referenceId);
-      allow delete: if isValidId(referenceId);
+      allow read: if isOperatorOrHigher();
+      allow create: if isSupervisorOrAdmin()
+        && isValidId(referenceId)
+        && hasNonNegativeReferenceStock(request.resource.data);
+      allow update: if isOperatorOrHigher()
+        && isValidId(referenceId)
+        && hasNonNegativeReferenceStock(request.resource.data);
+      allow delete: if isSupervisorOrAdmin() && isValidId(referenceId);
     }
 
     // Deliveries: Customer dispatches and return intake receipts
     match /deliveries/{deliveryId} {
-      allow read: if true;
-      allow create, update: if isValidId(deliveryId);
-      allow delete: if isValidId(deliveryId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(deliveryId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(deliveryId);
     }
 
     // Productions & Daily Productions
     match /productions/{productionId} {
-      allow read: if true;
-      allow create, update: if isValidId(productionId);
-      allow delete: if isValidId(productionId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(productionId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(productionId);
     }
 
     match /daily_productions/{dailyProductionId} {
-      allow read: if true;
-      allow create, update: if isValidId(dailyProductionId);
-      allow delete: if isValidId(dailyProductionId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(dailyProductionId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(dailyProductionId);
     }
 
-    // Disassemblies & Scraps
+    // Disassemblies (Unwrapped S2 recovery) & Scraps
     match /disassemblies/{disassemblyId} {
-      allow read: if true;
-      allow create, update: if isValidId(disassemblyId);
-      allow delete: if isValidId(disassemblyId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(disassemblyId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(disassemblyId);
     }
 
     match /scraps/{scrapId} {
-      allow read: if true;
-      allow create, update: if isValidId(scrapId);
-      allow delete: if isValidId(scrapId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(scrapId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(scrapId);
     }
 
     // Transactions (Audit trail): Historical records cannot be physically deleted
     match /transactions/{transactionId} {
-      allow read: if true;
-      allow create: if isValidId(transactionId);
-      allow update: if isValidId(transactionId);
-      // Immutable historical audit record: prevent deletion
+      allow read: if isOperatorOrHigher();
+      allow create: if isOperatorOrHigher() && isValidId(transactionId);
+      allow update: if isOperatorOrHigher() && isValidId(transactionId);
       allow delete: if false;
     }
 
-    // Invoices, Boxes, Adjustments, Archived Invoices
+    // Receiving Invoices: Operators can scan/save/approve/cancel pending invoices,
+    // but ONLY Managers/Supervisors can edit already-approved invoices or apply post-scan modifications.
     match /invoices/{invoiceId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(invoiceId);
+      allow read: if isOperatorOrHigher();
+      allow create: if isOperatorOrHigher()
+        && isValidId(invoiceId)
+        && (
+          isSupervisorOrAdmin()
+          || request.resource.data.get('modifiedAfterScanning', false) == false
+        );
+      allow update: if isValidId(invoiceId)
+        && (
+          isSupervisorOrAdmin()
+          || (
+            isOperatorOrHigher()
+            && resource.data.status == 'pending'
+            && request.resource.data.get('modifiedAfterScanning', false) == false
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'modificationHistory',
+              'appliedEditRequestIds',
+              'modifiedAfterScanning',
+              'modifiedAfterScanningAt',
+              'modifiedAfterScanningBy'
+            ])
+          )
+        );
+      allow delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
     }
 
     match /archived_invoices/{invoiceId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(invoiceId);
+      allow read: if isOperatorOrHigher();
+      allow create, update, delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
     }
 
     match /boxes/{boxId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(boxId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(boxId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(boxId);
     }
 
     match /adjustments/{adjustmentId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(adjustmentId);
+      allow read: if isOperatorOrHigher();
+      allow create: if isOperatorOrHigher() && isValidId(adjustmentId);
+      allow update, delete: if isSupervisorOrAdmin() && isValidId(adjustmentId);
     }
 
     // Protection logs: Immutable append-only audit logs
     match /protection_logs/{logId} {
-      allow read: if true;
-      allow create: if isValidId(logId);
+      allow read: if isSupervisorOrAdmin();
+      allow create: if isOperatorOrHigher() && isValidId(logId);
       allow update, delete: if false;
     }
 
     // Bezel Module: References and traceable audit operations
     match /bezel_references/{refId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(refId);
+      allow read: if isOperatorOrHigher();
+      allow create: if isSupervisorOrAdmin()
+        && isValidId(refId)
+        && hasNonNegativeBezelStock(request.resource.data);
+      allow update: if isOperatorOrHigher()
+        && isValidId(refId)
+        && hasNonNegativeBezelStock(request.resource.data);
+      allow delete: if isSupervisorOrAdmin() && isValidId(refId);
     }
 
     match /bezel_operations/{opId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(opId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(opId);
+      allow delete: if false;
     }
 
     match /bezel_invoices/{invoiceId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(invoiceId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isOperatorOrHigher() && isValidId(invoiceId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
     }
 
     // Blue Material Module: Settings & History Tracking
     match /blue_material_settings/{settingId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(settingId);
+      allow read: if isOperatorOrHigher();
+      allow create, update: if isSupervisorOrAdmin() && isValidId(settingId);
+      allow delete: if isAdmin() && isValidId(settingId);
     }
 
     match /blue_material_movements/{movementId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(movementId);
+      allow read: if isOperatorOrHigher();
+      allow create: if isOperatorOrHigher() && isValidId(movementId);
+      allow update, delete: if isSupervisorOrAdmin() && isValidId(movementId);
     }
 
     // Google Sheets Backup Metadata & Health Status
     match /backup_metadata/{metaId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(metaId);
+      allow read: if isSupervisorOrAdmin();
+      allow create, update: if isSupervisorOrAdmin() && isValidId(metaId);
+      allow delete: if isAdmin() && isValidId(metaId);
     }
 
     // =========================================================================
     // SAFE EXCEL-BASED MESH INCOMING & DOUBLE VERIFICATION COLLECTIONS
     // =========================================================================
+
     // Helper: Ensures public invoice metadata documents never duplicate private expected Excel payload
     function hasNoExpectedInvoiceFields(data) {
       return !data.keys().hasAny([
@@ -145,14 +249,18 @@ service cloud.firestore {
 
     // 1. Mesh Excel Invoice Metadata, Status Lifecycle & Append-Only Operator Verification Attempts
     match /mesh_excel_invoices/{invoiceId} {
-      allow read: if true;
+      allow read: if isOperatorOrHigher();
+
       // On Manager Excel upload/confirmation: ZERO stock is posted yet (stockPosted MUST start false)
-      allow create: if isValidId(invoiceId)
+      allow create: if isSupervisorOrAdmin()
+        && isValidId(invoiceId)
         && hasNoExpectedInvoiceFields(request.resource.data)
         && request.resource.data.workflowType in ['MESH_EXCEL_BLIND_VERIFICATION', 'MESH_EXCEL_DOUBLE_VERIFICATION']
         && request.resource.data.stockPosted == false
         && request.resource.data.status == 'pending_operator';
-      allow update: if isValidId(invoiceId)
+
+      allow update: if isOperatorOrHigher()
+        && isValidId(invoiceId)
         && hasNoExpectedInvoiceFields(request.resource.data)
         // Strictly immutable original Excel invoice identity (Operators can NEVER alter Excel invoice metadata)
         && request.resource.data.fileFingerprint == resource.data.fileFingerprint
@@ -176,17 +284,33 @@ service cloud.firestore {
         ]
         // Verification attempts are append-only (never shrink/delete historical attempts)
         && request.resource.data.verificationAttempts.size() >= resource.data.verificationAttempts.size()
-        // One-way stockPosted latch + atomic stock_post__<invoiceId> lock enforcement:
+        // One-way stockPosted latch + Manager-only post-scan edits + atomic stock_post__<invoiceId> lock enforcement:
         && (
-          // Case A: Already stock-posted -> permanently locked
-          (resource.data.stockPosted == true
+          // Case A: Already stock-posted -> permanently locked for Operators; ONLY Supervisors/Admins may apply post-scan corrections
+          (isSupervisorOrAdmin()
+            && resource.data.stockPosted == true
             && request.resource.data.stockPosted == true
             && request.resource.data.status in ['stock_posted', 'approved'])
           ||
           // Case B: Still pending/scanning/posting/needs_review/recount/rejected (not yet finalized)
+          // Manager-only status transitions (recount_requested, rejected) and post-scan edits require isSupervisorOrAdmin()
           (resource.data.stockPosted == false
             && request.resource.data.stockPosted == false
-            && !(request.resource.data.status in ['stock_posted', 'approved']))
+            && !(request.resource.data.status in ['stock_posted', 'approved'])
+            && (
+              isSupervisorOrAdmin()
+              || (
+                !(request.resource.data.status in ['recount_requested', 'rejected'])
+                && request.resource.data.get('modifiedAfterScanning', false) == false
+                && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                  'modifiedAfterScanning',
+                  'modifiedAfterScanningAt',
+                  'modifiedAfterScanningBy',
+                  'adjustedReferenceTotals',
+                  'postScanAdjustments'
+                ])
+              )
+            ))
           ||
           // Case C: Final single-execution completion (false -> true)
           // MUST create/have atomic stock_post__<invoiceId> lock in the same transaction
@@ -195,25 +319,28 @@ service cloud.firestore {
             && request.resource.data.status in ['stock_posted', 'approved']
             && existsAfter(/databases/$(database)/documents/mesh_excel_post_locks/$('stock_post__' + invoiceId)))
         );
+
       // Preserve immutable audit trail
       allow delete: if false;
     }
 
     // 2. Immutable Expected Excel Mesh Lines & Stock 1 Posting Audit
-    // Operators can READ expected lines via single-doc `get` during Double Verification,
-    // but expectedLines, expectedTotalQuantity, invoiceNumber, supplier, invoiceDate, and fileFingerprint
-    // are strictly IMMUTABLE after creation.
     match /mesh_excel_invoices_private/{invoiceId} {
-      allow list: if false;
-      allow get: if true;
+      // Managers/Supervisors may batch-list for Verification Reports; Operators cannot enumerate private expected invoices
+      allow list: if isSupervisorOrAdmin();
+      allow get: if isOperatorOrHigher();
+
       // On Manager Excel upload/confirmation: expected lines saved with stockPostingStatus == 'pending'
-      allow create: if isValidId(invoiceId)
+      allow create: if isSupervisorOrAdmin()
+        && isValidId(invoiceId)
         && request.resource.data.stockPostingStatus == 'pending'
         && request.resource.data.expectedLines is list
         && request.resource.data.expectedLines.size() > 0;
+
       // Only posting progress & audit fields may transition ('pending' -> 'posting' -> 'partial_failure'/'posted');
       // expectedLines & original Excel identity can NEVER be modified.
-      allow update: if isValidId(invoiceId)
+      allow update: if isOperatorOrHigher()
+        && isValidId(invoiceId)
         && resource.data.stockPostingStatus in ['pending', 'posting', 'partial_failure']
         && request.resource.data.expectedLines == resource.data.expectedLines
         && request.resource.data.expectedTotalQuantity == resource.data.expectedTotalQuantity
@@ -228,31 +355,42 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/mesh_excel_post_locks/$('stock_post__' + invoiceId))
           )
         );
+
       allow delete: if false;
     }
 
-    // 3. Atomic Import, Per-Reference Stock 1 Post & Final Invoice Post Locks (create-only, strictly immutable)
+    // 3. Atomic Import, Per-Reference Stock 1 Post, Final Invoice Post & Manager Post-Scan Edit Locks (create-only, strictly immutable)
     match /mesh_excel_post_locks/{lockId} {
-      allow get: if true;
+      allow get: if isOperatorOrHigher();
       allow list: if false;
       allow create: if isValidId(lockId)
         && request.resource.data.invoiceId is string
-        && request.resource.data.fileFingerprint is string
-        && request.resource.data.lockType in [
-          'invoice_supplier',
-          'invoice_number',
-          'file_fingerprint',
-          'stock_approval',
-          'stock_ref_post'
-        ];
+        && (
+          (isOperatorOrHigher()
+            && request.resource.data.fileFingerprint is string
+            && request.resource.data.lockType in [
+              'invoice_supplier',
+              'invoice_number',
+              'file_fingerprint',
+              'stock_approval',
+              'stock_ref_post'
+            ])
+          ||
+          (isSupervisorOrAdmin()
+            && request.resource.data.lockType == 'post_scan_edit'
+            && request.resource.data.requestId is string
+            && request.resource.data.reference is string)
+        );
       allow update, delete: if false;
     }
 
+    // Connectivity probe restricted to authenticated sessions only
     match /test/{testId} {
-      allow read: if true;
+      allow read: if isAuthenticated();
+      allow write: if false;
     }
 
-    // Default catch-all
+    // Default catch-all deny
     match /{document=**} {
       allow read, write: if false;
     }

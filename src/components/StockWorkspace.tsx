@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useDeferredValue, useEffect } from "react";
 import { Box, Adjustment, Reference, User, InventoryTransaction } from "../types";
 import { 
   Search, Filter, ArrowLeftRight, Clock, Trash2, Edit2, Check, X, Download, FileText, Calendar, UserCheck, Tag, Info,
@@ -85,6 +85,7 @@ export default function StockWorkspace({
 
   // Filter States (Dashboard & Inventory Views)
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [materialFilter, setMaterialFilter] = useState<"All" | "Mesh" | "Soft">("All");
 
   // Reference Add/Edit Modal State
@@ -114,20 +115,27 @@ export default function StockWorkspace({
   const [repDateFilter, setRepDateFilter] = useState("");
   const [repOperatorFilter, setRepOperatorFilter] = useState("All");
   const [repMovementFilter, setRepMovementFilter] = useState("All");
+  const [reportRowLimit, setReportRowLimit] = useState<number>(100);
+
+  useEffect(() => {
+    setReportRowLimit(100);
+  }, [reportType, repRefFilter, repDateFilter, repOperatorFilter, repMovementFilter, activeSubTab]);
 
   // Overall totals calculation for the top KPI summary cards
   const totalStock1 = useMemo(() => references.reduce((acc, r) => acc + (r.stock1 || 0), 0), [references]);
   const totalStock2 = useMemo(() => references.reduce((acc, r) => acc + (r.stock2 || 0), 0), [references]);
   const totalStock3 = useMemo(() => references.reduce((acc, r) => acc + (r.stock3 || 0), 0), [references]);
 
-  // Get unique operators from transactions for the filter dropdown
+  // Get unique operators from transactions for the filter dropdown (computed only when Reports tab is open)
   const operatorsList = useMemo(() => {
+    if (activeSubTab !== "reports") return ["All"];
     const list = transactions.map(t => t.operatorName).filter(Boolean);
     return ["All", ...Array.from(new Set(list))];
-  }, [transactions]);
+  }, [activeSubTab, transactions]);
 
-  // Compute filtered dataset for the selected report
+  // Compute filtered dataset for the selected report (skipped when not on Reports tab)
   const reportData = useMemo(() => {
+    if (activeSubTab !== "reports") return [];
     let baseData: any[] = [];
 
     if (reportType === "history") {
@@ -207,7 +215,12 @@ export default function StockWorkspace({
       return matchesRef && matchesDate && matchesOp && matchesMove;
     });
 
-  }, [reportType, repRefFilter, repDateFilter, repOperatorFilter, repMovementFilter, transactions, references]);
+  }, [activeSubTab, reportType, repRefFilter, repDateFilter, repOperatorFilter, repMovementFilter, transactions, references]);
+
+  const visibleReportData = useMemo(
+    () => reportData.slice(0, reportRowLimit),
+    [reportData, reportRowLimit]
+  );
 
   // Export formatted Excel (.xls) with custom Medium table styling
   const handleExportExcel = (styleTheme: "green" | "blue" | "dark" = "green") => {
@@ -422,11 +435,16 @@ export default function StockWorkspace({
 
   const handleSaveBoxChange = async (boxId: string) => {
     if (!onUpdateBox) return;
+    const qty = Number(editedBoxQty);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setStatusMsg({ type: "error", text: "Box quantity must be a valid number greater than 0." });
+      return;
+    }
     try {
       await onUpdateBox(boxId, {
         reference: editedBoxRef.trim().toUpperCase(),
-        expectedQty: Number(editedBoxQty),
-        actualQty: Number(editedBoxQty),
+        expectedQty: qty,
+        actualQty: qty,
         location: editedBoxLoc.trim()
       });
       setStatusMsg({ type: "success", text: "Carton updated & stock recalculated successfully." });
@@ -480,17 +498,26 @@ export default function StockWorkspace({
     if (!onUpdateReference) return;
     try {
       if (editingRefStage === "stock2") {
-        const norm = Number(editingRefStock2Normal) || 0;
-        const dis = Number(editingRefStock2Disassembly) || 0;
+        const norm = Number(editingRefStock2Normal);
+        const dis = Number(editingRefStock2Disassembly);
+        if (!Number.isFinite(norm) || norm < 0 || !Number.isFinite(dis) || dis < 0) {
+          setStatusMsg({ type: "error", text: "Normal S2 and Unwrapped S2 values must be valid non-negative numbers." });
+          return;
+        }
         await onUpdateReference(refId, {
           stock2Normal: norm,
           stock2Disassembly: dis,
           stock2: norm + dis
         });
-        setStatusMsg({ type: "success", text: `Stock 2 updated: Normal=${norm.toLocaleString()} PCS, Disassembly=${dis.toLocaleString()} PCS.` });
+        setStatusMsg({ type: "success", text: `Stock 2 updated: Normal S2=${norm.toLocaleString()} PCS, Unwrapped S2=${dis.toLocaleString()} PCS.` });
       } else {
+        const qtyVal = Number(editingRefQty);
+        if (!Number.isFinite(qtyVal) || qtyVal < 0) {
+          setStatusMsg({ type: "error", text: "Stock quantity must be a valid non-negative number." });
+          return;
+        }
         await onUpdateReference(refId, {
-          [editingRefStage]: Number(editingRefQty)
+          [editingRefStage]: qtyVal
         });
         setStatusMsg({ type: "success", text: `Reference ${editingRefStage.toUpperCase()} stock level updated successfully.` });
       }
@@ -502,8 +529,8 @@ export default function StockWorkspace({
   };
 
   const filteredReferences = useMemo(() => {
+    const q = (deferredSearchQuery || "").toLowerCase().trim();
     return references.filter(ref => {
-      const q = (searchQuery || "").toLowerCase().trim();
       const matchesSearch = !q ? true : (
         (ref.code || "").toLowerCase().includes(q) || 
         (ref.description || "").toLowerCase().includes(q) ||
@@ -513,7 +540,7 @@ export default function StockWorkspace({
       
       return matchesSearch && matchesMaterial;
     });
-  }, [references, searchQuery, materialFilter]);
+  }, [references, deferredSearchQuery, materialFilter]);
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto" id="stock-workspace-container">
@@ -998,10 +1025,10 @@ export default function StockWorkspace({
                 </h3>
                 <div className="flex flex-wrap items-center gap-2 mt-1">
                   <span className="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
-                    Normal: {references.reduce((sum, r) => sum + Math.max(0, r.stock2Normal !== undefined ? r.stock2Normal : (r.stock2 || 0) - (r.stock2Disassembly || 0)), 0).toLocaleString()} PCS
+                    Normal S2: {references.reduce((sum, r) => sum + Math.max(0, r.stock2Normal !== undefined ? r.stock2Normal : (r.stock2 || 0) - (r.stock2Disassembly || 0)), 0).toLocaleString()} PCS
                   </span>
                   <span className="px-2 py-0.5 rounded-lg bg-purple-50 text-purple-700 border border-purple-200/80 font-mono text-[11px] font-bold">
-                    Disassembly: {references.reduce((sum, r) => sum + (r.stock2Disassembly || 0), 0).toLocaleString()} PCS
+                    Unwrapped S2: {references.reduce((sum, r) => sum + (r.stock2Disassembly || 0), 0).toLocaleString()} PCS
                   </span>
                 </div>
               </div>
@@ -1052,8 +1079,8 @@ export default function StockWorkspace({
                     <th className="py-3 px-4">Description</th>
                     <th className="py-3 px-4">Material Type</th>
                     <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">NORMAL STOCK</th>
-                    <th className="py-3 px-4 text-right">DISASSEMBLY STOCK</th>
+                    <th className="py-3 px-4 text-right">NORMAL S2</th>
+                    <th className="py-3 px-4 text-right">UNWRAPPED S2</th>
                     <th className="py-3 px-4 text-right">TOTAL STOCK</th>
                     <th className="py-3 px-4 text-right">Last Update</th>
                     {(currentUser.role === "admin" || currentUser.role === "supervisor") && (
@@ -1117,7 +1144,7 @@ export default function StockWorkspace({
                               value={editingRefStock2Disassembly}
                               onChange={(e) => setEditingRefStock2Disassembly(Number(e.target.value))}
                               className="w-24 text-right border border-purple-500 px-2 py-1 font-mono text-xs rounded-xl focus:outline-none"
-                              placeholder="Disassembly"
+                              placeholder="Unwrapped S2"
                             />
                           ) : (ref.stock2Disassembly || 0) > 0 ? (
                             <span className="px-2 py-0.5 bg-purple-50 text-purple-800 rounded-md border border-purple-200/80 font-black">
@@ -1681,10 +1708,10 @@ export default function StockWorkspace({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs font-mono">
-                    {reportData.map((row, index) => {
+                    {visibleReportData.map((row, index) => {
                       const { scannedQty, realQty, diff } = parseTransactionQtyDetails(row);
                       return (
-                        <tr key={index} className="hover:bg-slate-50/70 transition-colors">
+                        <tr key={row.id || index} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3 px-4 text-[11px] text-slate-400">
                             {row.timestamp ? formatSystemTime(row.timestamp) : "N/A"}
                           </td>
@@ -1740,6 +1767,33 @@ export default function StockWorkspace({
                 </table>
               )}
             </div>
+            {reportType !== "all_stock" &&
+              reportType !== "s1_stock" &&
+              reportType !== "s2_stock" &&
+              reportType !== "s3_stock" &&
+              reportData.length > reportRowLimit && (
+                <div className="flex items-center justify-between px-4 py-3 bg-slate-50 border-t border-slate-100">
+                  <span className="text-xs font-mono text-slate-500">
+                    Showing {visibleReportData.length} of {reportData.length} movements
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReportRowLimit((prev) => prev + 100)}
+                      className="px-3.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer"
+                    >
+                      Load 100 more
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReportRowLimit(reportData.length)}
+                      className="px-3.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold transition-all cursor-pointer"
+                    >
+                      Show all
+                    </button>
+                  </div>
+                </div>
+              )}
           </div>
 
         </div>

@@ -1,11 +1,18 @@
 export type UserRole = "operator" | "supervisor" | "admin";
 
+export interface PublicAuthProfile {
+  id: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+}
+
 export interface User {
   id: string;
   username: string;
   fullName: string;
   role: UserRole;
-  pin: string;
+  pin?: string;
 }
 
 export interface Box {
@@ -20,6 +27,7 @@ export interface Box {
   materialType?: "Mesh" | "Leather" | "Soft";
   invoiceNumber?: string;
   palletQuality?: string;
+  destinationStock?: "Stock 1" | "Stock 2" | "Stock 3";
 }
 
 export interface Adjustment {
@@ -126,9 +134,10 @@ export interface ScrapEntry {
   serverTimestamp?: any;
   sourceStock?: "Stock 1" | "Stock 2" | "Stock 3";
   stockDeductedFrom: "Stock 1" | "Stock 2" | "Stock 3";
+  stock2Subtype?: "normal" | "disassembly";
   stockBefore: number;
   stockAfter: number;
-  status?: "completed" | "edited" | "deleted";
+  status?: "completed" | "edited" | "deleted" | "reversed";
   changeHistory?: Array<{ action: string; oldQty: number; newQty: number; modifiedBy: string; timestamp: number | string | any; reason: string }>;
 }
 
@@ -136,8 +145,8 @@ export interface InventoryTransaction {
   id: string;
   barcode?: string;
   reference: string;
-  movementType: "STOCK 1 IN" | "STOCK 1 OUT" | "TRANSFER S1->S2" | "STOCK 2 IN" | "STOCK 2 OUT" | "STOCK 2 OUT / STOCK 3 IN" | "STOCK 3 IN" | "STOCK 3 OUT" | "TRANSFER" | "DELIVERY" | "SCRAP (CON COLA)" | "SCRAP (SIN COLA)" | "RETURN S2->S1" | "RETURN S3->S1" | "INCOMPLETA" | string;
-  stock: "Stock 1" | "Stock 2" | "Stock 3" | "Stock 1 -> Stock 2" | "Stock 2 -> Stock 3" | "Stock 2 -> Stock 1" | string;
+  movementType: "STOCK 1 IN" | "STOCK 1 OUT" | "TRANSFER S1->S2" | "STOCK 2 IN" | "STOCK 2 OUT" | "STOCK 2 OUT / STOCK 3 IN" | "STOCK 3 IN" | "STOCK 3 OUT" | "TRANSFER" | "DELIVERY" | "SCRAP (CON COLA)" | "SCRAP (SIN COLA)" | "RETURN S2->S1" | "RETURN S3->S1" | "RETURN S3->UNWRAPPED S2" | "INCOMPLETA" | string;
+  stock: "Stock 1" | "Stock 2" | "Stock 3" | "Stock 1 -> Stock 2" | "Stock 2 -> Stock 3" | "Stock 2 -> Stock 1" | "Stock 3 -> Unwrapped S2" | string;
   quantity: number;
   operatorName: string;
   timestamp: string | any;
@@ -158,6 +167,11 @@ export interface InventoryTransaction {
   stock1After?: number;
   stock2Before?: number;
   stock2After?: number;
+  stock2NormalBefore?: number;
+  stock2NormalAfter?: number;
+  stock2DisassemblyBefore?: number;
+  stock2DisassemblyAfter?: number;
+  stock2Subtype?: "normal" | "disassembly";
   stock3Before?: number;
   stock3After?: number;
   destinationStock?: "Stock 1" | "Stock 2" | "Stock 3";
@@ -200,13 +214,43 @@ export type InvoiceSourceType =
   | "RETURN_ZDF_PRECOSIDO"   // Stock 2 IN (Precosido Return ZDF)
   | "RETURN_ZDF_RED_CAGE";   // Stock 3 IN (Red Cage Return ZDF)
 
+export interface InvoiceModificationChange {
+  reference: string;
+  destinationStock: "Stock 1" | "Stock 2" | "Stock 3";
+  originalScannedQty?: number;
+  previousApprovedQty?: number;
+  oldQty: number;
+  newQty: number;
+  delta: number;
+  stockBefore?: number;
+  stockAfter?: number;
+}
+
+export interface InvoiceModificationRecord {
+  id: string;
+  requestId: string;
+  modifiedAt: string;
+  modifiedBy: string;
+  modifiedById?: string;
+  reason: string;
+  invoiceStatusAtEdit: "pending" | "approved";
+  previousInvoiceNumber: string;
+  newInvoiceNumber: string;
+  originalScannedTotalQty?: number;
+  previousApprovedTotalQty?: number;
+  previousTotalQty: number;
+  newTotalQty: number;
+  changes: InvoiceModificationChange[];
+  transactionIds: string[];
+}
+
 export interface ReceivingInvoice {
   id: string; // Unique session/invoice ID
   invoiceNumber: string;
   operator: string;
   operatorId?: string;
   createdAt: string;
-  status: "pending" | "approved" | "cancelled";
+  status: "pending" | "approved" | "cancelled" | "reversed";
   items: ScannedInvoiceBox[];
   totalBoxes: number;
   totalQuantity: number;
@@ -221,6 +265,11 @@ export interface ReceivingInvoice {
   modifiedAfterScanning?: boolean;
   modifiedAfterScanningAt?: string;
   modifiedAfterScanningBy?: string;
+  originalScannedItems?: ScannedInvoiceBox[];
+  originalScannedTotalQuantity?: number;
+  previousApprovedItems?: ScannedInvoiceBox[];
+  modificationHistory?: InvoiceModificationRecord[];
+  appliedEditRequestIds?: string[];
 }
 
 export interface ReferenceSummary {
@@ -245,6 +294,7 @@ export type ProtectionEventType =
   | "INVALID_QUANTITY_BLOCKED"
   | "UNKNOWN_REFERENCE_BLOCKED"
   | "DUPLICATE_OPERATION_BLOCKED"
+  | "DUPLICATE_BLOCKED"
   | "INVALID_OPERATION_TYPE_BLOCKED"
   | "UNAUTHORIZED_WRITE_BLOCKED"
   | "CONCURRENCY_CONFLICT"
@@ -358,7 +408,7 @@ export interface BezelInvoice {
 
 export interface MeshInventoryAdjustment {
   reference: string;
-  stockType: "STOCK 1" | "STOCK 2" | "STOCK 2 NORMAL" | "STOCK 2 DISASSEMBLY" | "STOCK 3";
+  stockType: "STOCK 1" | "STOCK 2" | "STOCK 2 NORMAL" | "STOCK 2 DISASSEMBLY" | "STOCK 2 UNWRAPPED" | "STOCK 3";
   previousSystemQuantity: number;
   physicalQuantity: number;
   difference?: number;
@@ -608,7 +658,11 @@ export interface MeshExcelManagerDecisionRecord {
 
 export interface MeshExcelPostScanAdjustment {
   id: string;
+  requestId?: string;
+  invoiceStatusAtEdit?: "pending" | "approved" | "stock_posted";
   reference: string;
+  originalScannedQty?: number;
+  previousApprovedQty?: number;
   oldQty: number;
   newQty: number;
   delta: number; // newQty - oldQty (negative removes from Stock 1, positive adds to Stock 1)

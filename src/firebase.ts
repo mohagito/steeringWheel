@@ -1,14 +1,36 @@
 /// <reference types="vite/client" />
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getAuth } from "firebase/auth";
-import { 
-  initializeFirestore, 
-  getFirestore, 
+import { getAuth, connectAuthEmulator } from "firebase/auth";
+import {
+  initializeFirestore,
+  getFirestore,
+  connectFirestoreEmulator,
   memoryLocalCache,
-  doc,
-  getDocFromServer,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   setLogLevel
 } from "firebase/firestore";
+
+export enum OperationType {
+  CREATE = "create",
+  UPDATE = "update",
+  DELETE = "delete",
+  LIST = "list",
+  GET = "get",
+  WRITE = "write"
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string;
+    email?: string | null;
+    emailVerified?: boolean;
+    isAnonymous?: boolean;
+  };
+}
 
 // Suppress harmless internal warnings in multi-tab / iframe development environments
 if (typeof window !== "undefined") {
@@ -63,39 +85,86 @@ const firebaseConfig = {
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(app);
 
-// Initialize Firestore with forced long-polling & memory cache to prevent
-// iframe WebChannel stalls and multi-tab IndexedDB lease "client is offline" errors
+// Initialize Firestore with fast auto-detected WebChannel streaming + multi-tab IndexedDB cache
+// so stock data loads instantaneously from cache and syncs live without long-polling stalls.
 let db: any;
 const firestoreDbId = firebaseConfig.firestoreDatabaseId;
 
 try {
+  const localCache =
+    typeof window !== "undefined" && typeof indexedDB !== "undefined"
+      ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+      : memoryLocalCache();
+
   db = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
-      localCache: memoryLocalCache()
+      experimentalAutoDetectLongPolling: true,
+      localCache
     },
     firestoreDbId
   );
 } catch (e) {
   try {
-    db = getFirestore(app, firestoreDbId);
-  } catch (err) {
-    db = getFirestore(app);
+    db = initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: memoryLocalCache()
+      },
+      firestoreDbId
+    );
+  } catch {
+    try {
+      db = getFirestore(app, firestoreDbId);
+    } catch (err) {
+      db = getFirestore(app);
+    }
   }
 }
 
-// Non-blocking startup connectivity check
-if (typeof window !== "undefined") {
-  (async () => {
-    try {
-      await getDocFromServer(doc(db, "test", "connection"));
-    } catch (error) {
-      if (error instanceof Error && error.message.includes("the client is offline")) {
-        console.warn("Firestore connectivity check notice: client reported offline on initial boot.");
-      }
+// Optional local Firebase Emulator wiring (explicitly opt-in via VITE_* env vars)
+const authEmulatorHost = (import.meta as any).env?.VITE_FIREBASE_AUTH_EMULATOR_HOST;
+if (typeof authEmulatorHost === "string" && authEmulatorHost.trim()) {
+  const normalizedUrl = authEmulatorHost.startsWith("http")
+    ? authEmulatorHost.trim()
+    : `http://${authEmulatorHost.trim()}`;
+  try {
+    connectAuthEmulator(auth, normalizedUrl, { disableWarnings: true });
+  } catch {
+    // Already connected
+  }
+}
+
+const firestoreEmulatorHost = (import.meta as any).env?.VITE_FIRESTORE_EMULATOR_HOST;
+if (typeof firestoreEmulatorHost === "string" && firestoreEmulatorHost.trim()) {
+  const [host, portStr] = firestoreEmulatorHost.trim().split(":");
+  const port = Number(portStr) || 8080;
+  try {
+    connectFirestoreEmulator(db, host, port);
+  } catch {
+    // Already connected
+  }
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    operationType,
+    path,
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous
     }
-  })();
+  };
+  console.error("Firestore Error:", JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
 }
 
 export { db };

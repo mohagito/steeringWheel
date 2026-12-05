@@ -30,7 +30,11 @@ interface InvoicesWorkspaceProps {
   deliveries?: Delivery[];
   onDeleteInvoice?: (invoiceId: string, invoiceNumber?: string) => Promise<void>;
   onClearAllInvoices?: () => Promise<void>;
-  onUpdateInvoice?: (updatedInvoice: ReceivingInvoice, previousInvoice?: ReceivingInvoice) => Promise<void>;
+  onUpdateInvoice?: (
+    updatedInvoice: ReceivingInvoice,
+    previousInvoice?: ReceivingInvoice,
+    options?: { reason?: string; editRequestId?: string }
+  ) => Promise<any>;
   onApproveInvoice?: (invoiceId: string) => Promise<void>;
   initialOpenExcelInvoiceId?: string | null;
   onClearInitialOpenExcelInvoice?: () => void;
@@ -93,12 +97,21 @@ export default function InvoicesWorkspace({
   // Invoice Validation States
   const [isValidating, setIsValidating] = useState(false);
   const [validatingInvoiceId, setValidatingInvoiceId] = useState<string | null>(null);
+  const [editReason, setEditReason] = useState("");
+  const [editRequestId, setEditRequestId] = useState("");
 
   // Sync selectedInvoice if real-time invoices change
   useEffect(() => {
     if (selectedInvoice) {
       const live = invoices.find(i => i.id === selectedInvoice.id);
-      if (live && (live.status !== selectedInvoice.status || live.totalQuantity !== selectedInvoice.totalQuantity || live.totalBoxes !== selectedInvoice.totalBoxes)) {
+      if (
+        live &&
+        (live.status !== selectedInvoice.status ||
+          live.totalQuantity !== selectedInvoice.totalQuantity ||
+          live.totalBoxes !== selectedInvoice.totalBoxes ||
+          live.modifiedAfterScanning !== selectedInvoice.modifiedAfterScanning ||
+          (live.modificationHistory?.length || 0) !== (selectedInvoice.modificationHistory?.length || 0))
+      ) {
         setSelectedInvoice(live);
       }
     }
@@ -743,25 +756,25 @@ export default function InvoicesWorkspace({
       const idKey = (inv.id || "").trim().toUpperCase();
       const numKey = (inv.invoiceNumber || "").trim().toUpperCase();
 
-      // 1. Immediately track as deleted in local state & localStorage so it is removed from UI instantly
-      setDeletedInvoiceKeys(prev => {
-        const next = new Set(prev);
-        if (idKey) next.add(idKey);
-        if (numKey) next.add(numKey);
-        try {
-          localStorage.setItem("epp_deleted_invoice_keys", JSON.stringify(Array.from(next)));
-        } catch (e) {}
-        return next;
-      });
-
-      // 2. If details modal is open for this invoice, close it
-      if (selectedInvoice?.id === inv.id || selectedInvoice?.invoiceNumber === inv.invoiceNumber) {
-        setSelectedInvoice(null);
-      }
-
       try {
-        // 3. Perform backend / database deletion across invoices, deliveries, and boxes
+        // 1. Perform backend / database deletion first so failures are never masked
         await onDeleteInvoice(inv.id, inv.invoiceNumber);
+
+        // 2. Track as deleted in local state & localStorage only after Firestore succeeds
+        setDeletedInvoiceKeys(prev => {
+          const next = new Set(prev);
+          if (idKey) next.add(idKey);
+          if (numKey) next.add(numKey);
+          try {
+            localStorage.setItem("epp_deleted_invoice_keys", JSON.stringify(Array.from(next)));
+          } catch (e) {}
+          return next;
+        });
+
+        // 3. If details modal is open for this invoice, close it
+        if (selectedInvoice?.id === inv.id || selectedInvoice?.invoiceNumber === inv.invoiceNumber) {
+          setSelectedInvoice(null);
+        }
 
         await Swal.fire({
           title: "Record Deleted",
@@ -771,13 +784,12 @@ export default function InvoicesWorkspace({
           showConfirmButton: false
         });
       } catch (err: any) {
-        console.warn("Delete invoice notice:", err);
+        console.error("Delete invoice failed:", err);
         await Swal.fire({
-          title: "Record Deleted",
-          text: `Record ${inv.invoiceNumber} was removed from the register.`,
-          icon: "success",
-          timer: 1500,
-          showConfirmButton: false
+          title: "Deletion Failed",
+          text: err?.message || `Could not delete record ${inv.invoiceNumber}. No local override was applied.`,
+          icon: "error",
+          confirmButtonColor: "#dc2626"
         });
       }
     }
@@ -799,15 +811,27 @@ export default function InvoicesWorkspace({
   }, [editingInvoice]);
 
   const handleOpenEditModal = (inv: ReceivingInvoice) => {
+    if (inv.status === "cancelled" || inv.status === "reversed") {
+      Swal.fire({
+        icon: "warning",
+        title: "Editing Blocked",
+        text: `Cannot modify a ${inv.status.toUpperCase()} invoice.`
+      });
+      return;
+    }
     setOriginalInvoiceForEdit(inv);
     const cloned: ReceivingInvoice = JSON.parse(JSON.stringify(inv));
     if (!cloned.items) cloned.items = [];
     setEditingInvoice(cloned);
+    setEditReason("");
+    setEditRequestId(`inv-edit-${inv.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   };
 
   const handleCloseEditModal = () => {
     setEditingInvoice(null);
     setOriginalInvoiceForEdit(null);
+    setEditReason("");
+    setEditRequestId("");
   };
 
   const handleEditItemChange = (index: number, field: keyof ScannedInvoiceBox, value: any) => {
@@ -935,6 +959,16 @@ export default function InvoicesWorkspace({
       }
     }
 
+    const cleanReason = editReason.trim();
+    if (!cleanReason) {
+      Swal.fire({
+        icon: "warning",
+        title: "Modification Reason Required",
+        text: "Please enter a clear reason for modifying this invoice after operator scanning."
+      });
+      return;
+    }
+
     const isApproved = originalInvoiceForEdit?.status === "approved";
     const confirmRes = await Swal.fire({
       title: "Save Invoice Modifications?",
@@ -943,12 +977,18 @@ export default function InvoicesWorkspace({
           <p><strong>Invoice Number:</strong> <span style="color: #2563eb;">${cleanedInvoiceNumber}</span></p>
           <p><strong>Total Boxes:</strong> ${editingInvoice.totalBoxes} box(es)</p>
           <p><strong>Total Quantity:</strong> <strong>${editingInvoice.totalQuantity.toLocaleString()} PCS</strong></p>
+          <p><strong>Status Label:</strong> <strong>Modified After Scanning</strong></p>
           ${isApproved ? `
             <div style="margin-top: 12px; padding: 10px; background-color: #fef3c7; border: 1px solid #fde68a; border-radius: 8px; color: #92400e; font-size: 12px;">
-              <strong>Stock 1 Synchronization:</strong><br/>
-              Because this invoice is already <strong>APPROVED</strong>, any changes in quantity will automatically adjust the Stock 1 inventory level for the affected references.
+              <strong>Atomic Stock 1 Synchronization:</strong><br/>
+              Because this invoice is already <strong>APPROVED</strong>, only the exact quantity difference (new &minus; previously posted) will be applied to Stock 1 inside an atomic transaction.
             </div>
-          ` : ''}
+          ` : `
+            <div style="margin-top: 12px; padding: 10px; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; color: #1e3a8a; font-size: 12px;">
+              <strong>Pending Approval (Zero Stock Change):</strong><br/>
+              Corrected quantities will be saved and original operator scans preserved. Stock 1 will only update when this invoice is approved.
+            </div>
+          `}
         </div>
       `,
       icon: isApproved ? "warning" : "question",
@@ -962,22 +1002,33 @@ export default function InvoicesWorkspace({
 
     try {
       setIsSavingEdit(true);
-      await onUpdateInvoice(editingInvoice, originalInvoiceForEdit || undefined);
+      const reqId =
+        editRequestId ||
+        `inv-edit-${editingInvoice.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const res = await onUpdateInvoice(
+        editingInvoice,
+        originalInvoiceForEdit || undefined,
+        { reason: cleanReason, editRequestId: reqId }
+      );
 
-      // If details modal is open for this invoice, keep it synced
       if (selectedInvoice && selectedInvoice.id === editingInvoice.id) {
-        setSelectedInvoice({
-          ...editingInvoice,
-          invoiceNumber: cleanedInvoiceNumber
-        });
+        setSelectedInvoice(
+          res?.invoice || {
+            ...editingInvoice,
+            invoiceNumber: cleanedInvoiceNumber,
+            modifiedAfterScanning: true,
+            modifiedAfterScanningBy: currentUser.fullName,
+            modifiedAfterScanningAt: new Date().toISOString()
+          }
+        );
       }
 
       handleCloseEditModal();
       Swal.fire({
         icon: "success",
         title: "Invoice Updated",
-        text: `Invoice ${cleanedInvoiceNumber} has been updated successfully.`,
-        timer: 2000,
+        text: `Invoice ${cleanedInvoiceNumber} updated and marked "Modified After Scanning".`,
+        timer: 2200,
         showConfirmButton: false
       });
     } catch (err: any) {
@@ -1563,7 +1614,10 @@ export default function InvoicesWorkspace({
                             <Eye className="w-3.5 h-3.5" />
                             <span>Details</span>
                           </button>
-                          {onUpdateInvoice && (currentUser.role === "admin" || currentUser.role === "supervisor") && (
+                          {onUpdateInvoice &&
+                            (currentUser.role === "admin" || currentUser.role === "supervisor") &&
+                            inv.status !== "cancelled" &&
+                            inv.status !== "reversed" && (
                             <button
                               type="button"
                               id={`invoice-btn-edit-${inv.invoiceNumber}`}
@@ -1691,7 +1745,10 @@ export default function InvoicesWorkspace({
                       )}
                     </button>
                   )}
-                  {onUpdateInvoice && (currentUser.role === "admin" || currentUser.role === "supervisor") && (
+                  {onUpdateInvoice &&
+                    (currentUser.role === "admin" || currentUser.role === "supervisor") &&
+                    selectedInvoice.status !== "cancelled" &&
+                    selectedInvoice.status !== "reversed" && (
                     <button
                       onClick={() => handleOpenEditModal(selectedInvoice)}
                       className="px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/40 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
@@ -1951,6 +2008,93 @@ export default function InvoicesWorkspace({
                       <span className="font-bold text-slate-700">Notes / Audit Remarks:</span> {selectedInvoice.notes}
                     </div>
                   )}
+
+                  {selectedInvoice.modifiedAfterScanning && (
+                    <div className="space-y-2 pt-2 border-t border-slate-200">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-mono font-bold text-amber-800 uppercase">
+                          Modified After Scanning &mdash; Audit History
+                        </span>
+                        {typeof selectedInvoice.originalScannedTotalQuantity === "number" && (
+                          <span className="font-mono text-[11px] text-slate-600">
+                            Original Operator Scan:{" "}
+                            <strong>{selectedInvoice.originalScannedTotalQuantity.toLocaleString()} PCS</strong>
+                            {" → "}Current:{" "}
+                            <strong className="text-amber-900">{selectedInvoice.totalQuantity.toLocaleString()} PCS</strong>
+                          </span>
+                        )}
+                      </div>
+
+                      {selectedInvoice.modificationHistory && selectedInvoice.modificationHistory.length > 0 ? (
+                        <div className="border border-amber-200 bg-amber-50/40 rounded-lg divide-y divide-amber-200/70 text-xs">
+                          {selectedInvoice.modificationHistory.map((mod) => (
+                            <div key={mod.id} className="p-2.5 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                                <span className="font-bold text-slate-900">
+                                  {mod.modifiedBy} &bull;{" "}
+                                  <span className="text-amber-800 uppercase">
+                                    {mod.invoiceStatusAtEdit === "approved" ? "Post-Approval Stock Adjustment" : "Pending Approval Correction"}
+                                  </span>
+                                </span>
+                                <span className="text-slate-500">
+                                  {formatSystemDate(mod.modifiedAt)} {formatSystemTime(mod.modifiedAt)}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-700">
+                                Reason: <strong>{mod.reason}</strong>
+                              </div>
+                              {mod.changes.length > 0 && (
+                                <div className="space-y-1 pt-0.5 font-mono text-[11px]">
+                                  {mod.changes.map((ch, i) => (
+                                    <div key={`${mod.id}-${i}`} className="text-slate-800 flex flex-wrap items-center gap-x-2">
+                                      <span>
+                                        <strong>{ch.reference}</strong> ({ch.destinationStock}):
+                                      </span>
+                                      {typeof ch.originalScannedQty === "number" && (
+                                        <span className="text-slate-500">
+                                          Orig: {ch.originalScannedQty}
+                                        </span>
+                                      )}
+                                      {typeof ch.previousApprovedQty === "number" && (
+                                        <span className="text-slate-500">
+                                          Prev Approved: {ch.previousApprovedQty}
+                                        </span>
+                                      )}
+                                      <span>
+                                        {ch.oldQty} &rarr; <strong>{ch.newQty} PCS</strong> (
+                                        <span className={ch.delta < 0 ? "text-rose-700 font-bold" : "text-emerald-700 font-bold"}>
+                                          {ch.delta > 0 ? `+${ch.delta}` : ch.delta}
+                                        </span>
+                                        )
+                                      </span>
+                                      <span className="text-slate-600">
+                                        {typeof ch.stockBefore === "number" && typeof ch.stockAfter === "number"
+                                          ? `Stock: ${ch.stockBefore} → ${ch.stockAfter}`
+                                          : "Pending Approval (0 stock change)"}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {mod.transactionIds && mod.transactionIds.length > 0 && (
+                                <div className="text-[10px] font-mono text-slate-500 pt-0.5">
+                                  Stock Movement Ref: {mod.transactionIds.join(", ")}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] font-mono text-amber-800 bg-amber-50/50 border border-amber-200 rounded p-2">
+                          Modified after scanning by {selectedInvoice.modifiedAfterScanningBy || "Manager"}
+                          {selectedInvoice.modifiedAfterScanningAt
+                            ? ` at ${formatSystemDate(selectedInvoice.modifiedAfterScanningAt)} ${formatSystemTime(selectedInvoice.modifiedAfterScanningAt)}`
+                            : ""}
+                          .
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
               </div>
@@ -1961,7 +2105,10 @@ export default function InvoicesWorkspace({
                   EPP Inventory Control &bull; Stock 1 Receiving System
                 </div>
                 <div className="flex items-center gap-2">
-                  {onUpdateInvoice && (currentUser.role === "admin" || currentUser.role === "supervisor") && (
+                  {onUpdateInvoice &&
+                    (currentUser.role === "admin" || currentUser.role === "supervisor") &&
+                    selectedInvoice.status !== "cancelled" &&
+                    selectedInvoice.status !== "reversed" && (
                     <button
                       onClick={() => handleOpenEditModal(selectedInvoice)}
                       className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs rounded transition-colors flex items-center gap-1.5 cursor-pointer border border-amber-300 shadow-2xs"
@@ -2259,6 +2406,27 @@ export default function InvoicesWorkspace({
                         </div>
                       </div>
                     ))}
+                  </div>
+                </div>
+
+                {/* Required Modification Reason for Audit Trail */}
+                <div className="bg-amber-50/70 p-4 rounded-xl border border-amber-200 space-y-2">
+                  <label
+                    htmlFor="edit-invoice-reason-input"
+                    className="block text-xs font-bold text-amber-900 uppercase tracking-wider font-mono"
+                  >
+                    Reason for Modification After Scanning *
+                  </label>
+                  <input
+                    id="edit-invoice-reason-input"
+                    type="text"
+                    value={editReason}
+                    onChange={(e) => setEditReason(e.target.value)}
+                    placeholder="e.g. Operator scanned duplicate box / wrong piece count"
+                    className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                  />
+                  <div className="text-[11px] text-amber-800">
+                    Original operator scan quantities are preserved permanently. This invoice will be labeled <strong>Modified After Scanning</strong>.
                   </div>
                 </div>
 

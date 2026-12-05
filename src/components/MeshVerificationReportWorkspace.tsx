@@ -1,25 +1,27 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useCallback,
+  useRef,
+  useDeferredValue,
+  memo
+} from "react";
 import {
-  FileSpreadsheet,
-  FileBarChart2,
   Search,
   Download,
   Printer,
   RefreshCw,
-  CheckCircle2,
   AlertTriangle,
-  Clock,
   ArrowLeft,
   ShieldCheck,
-  Package,
-  Calendar,
-  User as UserIcon,
-  Layers,
-  XCircle,
-  Eye,
   Lock,
   FileDown,
-  Pencil
+  Pencil,
+  X,
+  ChevronLeft,
+  ChevronRight,
+  CheckCircle2
 } from "lucide-react";
 import Swal from "sweetalert2";
 import {
@@ -32,15 +34,34 @@ import {
 } from "../types";
 import {
   fetchManagerExpectedInvoice,
-  computeMeshExcelComparison,
+  fetchManagerExpectedInvoicesBatch,
   recoverPartialMeshExcelStockPosting,
-  editPostedMeshExcelReferenceQuantity
+  editPendingMeshExcelReferenceQuantity,
+  editPostedMeshExcelReferenceQuantity,
+  approveAndPostMeshExcelInvoice
 } from "../services/meshExcelWorkflowService";
 import { formatSystemDateTime, getMoroccoTodayDateString } from "../utils/timeUtils";
 import {
   downloadMeshVerificationInvoicePdf,
   EPP_NATUR_LOGO_PATH
 } from "../services/meshVerificationPdfReport";
+import {
+  ReportLineRow,
+  ComputedInvoiceReport,
+  ReportStatusFilter,
+  buildInvoiceCacheSignature,
+  getStaleInvoiceIds,
+  buildRelevantTransactionMap,
+  computeSingleInvoiceReport,
+  computeTabCounts,
+  filterInvoiceReports,
+  computeReportKpis,
+  paginateReports,
+  buildMasterReportCsvContent,
+  buildSingleInvoiceCsvContent,
+  triggerCsvFileDownload,
+  escapeHtml
+} from "../utils/meshVerificationReportUtils";
 
 interface MeshVerificationReportWorkspaceProps {
   meshExcelInvoices: MeshExcelInvoicePublic[];
@@ -50,57 +71,346 @@ interface MeshVerificationReportWorkspaceProps {
   onNavigateToInvoices?: () => void;
 }
 
-interface ReportLineRow {
-  reference: string;
-  description: string;
-  excelQty: number;
-  scannedQty: number;
-  difference: number;
-  addedToStock1: number;
-  stock1Before: number | null;
-  stock1After: number | null;
-  boxCount: number;
-  status: MeshExcelComparisonRow["status"];
-  modifiedAfterScanning?: boolean;
-  originalScannedQty?: number;
+const DEFAULT_PAGE_SIZE = 25;
+const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
+
+function getInvoiceStatusDisplay(rep: ComputedInvoiceReport): {
+  label: string;
+  tone: string;
+  dot: string;
+} {
+  if (rep.isStockPosted) {
+    return {
+      label: "Approved",
+      tone: "text-emerald-700",
+      dot: "bg-emerald-500"
+    };
+  }
+  if (rep.needsRecovery) {
+    return {
+      label: "Needs Recovery",
+      tone: "text-rose-700",
+      dot: "bg-rose-500"
+    };
+  }
+  if (rep.isRejected) {
+    return {
+      label: "Rejected",
+      tone: "text-rose-700",
+      dot: "bg-rose-500"
+    };
+  }
+  if (rep.isVerified) {
+    return {
+      label: "Verified",
+      tone: "text-blue-700",
+      dot: "bg-blue-500"
+    };
+  }
+  return {
+    label: "Pending",
+    tone: "text-slate-600",
+    dot: "bg-slate-400"
+  };
 }
 
-interface ComputedInvoiceReport {
-  pub: MeshExcelInvoicePublic;
-  priv: MeshExcelInvoicePrivate | null;
-  excelTotalQty: number;
-  excelRefCount: number;
-  scannedTotalQty: number;
-  scannedBoxCount: number;
-  difference: number;
-  addedToStock1: number;
-  isStockPosted: boolean;
-  isExactMatch: boolean;
-  hasDiscrepancy: boolean;
-  needsRecovery: boolean;
-  lines: ReportLineRow[];
+function getLineStatusDisplay(
+  status: MeshExcelComparisonRow["status"],
+  hasVerifiedAttempt: boolean
+): { label: string; tone: string } {
+  if (!hasVerifiedAttempt) {
+    return { label: "Pending", tone: "text-slate-500" };
+  }
+  switch (status) {
+    case "match":
+      return { label: "Match", tone: "text-emerald-700" };
+    case "insufficient":
+      return { label: "Shortage", tone: "text-amber-700" };
+    case "excess":
+      return { label: "Excess", tone: "text-purple-700" };
+    case "unexpected":
+      return { label: "Unexpected", tone: "text-blue-700" };
+    case "missing":
+    default:
+      return { label: "Not Scanned", tone: "text-rose-700" };
+  }
 }
 
-function escapeCsvCell(val: string | number | null | undefined): string {
-  const str = val === null || val === undefined ? "" : String(val);
-  return `"${str.replace(/"/g, '""')}"`;
+interface InvoiceReportRowProps {
+  rep: ComputedInvoiceReport;
+  isDownloadingPdf: boolean;
+  onOpenReport: (invoiceId: string) => void;
+  onDownloadPdf: (rep: ComputedInvoiceReport) => void;
 }
 
-function triggerCsvDownload(filename: string, headers: string[], rows: (string | number | null | undefined)[][]) {
-  const csvLines = [
-    headers.map(escapeCsvCell).join(","),
-    ...rows.map((row) => row.map(escapeCsvCell).join(","))
-  ];
-  const blob = new Blob(["\uFEFF" + csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+const InvoiceReportRow = memo(function InvoiceReportRow({
+  rep,
+  isDownloadingPdf,
+  onOpenReport,
+  onDownloadPdf
+}: InvoiceReportRowProps) {
+  const status = getInvoiceStatusDisplay(rep);
+  const diffColor = !rep.hasVerifiedAttempt
+    ? "text-slate-400"
+    : rep.difference === 0
+    ? "text-emerald-700"
+    : rep.difference < 0
+    ? "text-rose-700"
+    : "text-amber-700";
+
+  const rowAccent = rep.hasDiscrepancy
+    ? "border-l-2 border-l-amber-400"
+    : rep.needsRecovery
+    ? "border-l-2 border-l-rose-500"
+    : "border-l-2 border-l-transparent";
+
+  return (
+    <tr
+      onClick={() => onOpenReport(rep.pub.id)}
+      className={`hover:bg-slate-50/90 transition-colors cursor-pointer group ${rowAccent}`}
+    >
+      <td className="px-4 py-3 whitespace-nowrap">
+        <div className="font-mono font-semibold text-slate-900 group-hover:text-blue-700 transition-colors">
+          {rep.pub.invoiceNumber}
+        </div>
+        <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+          {rep.pub.invoiceDate || "—"}
+        </div>
+      </td>
+
+      <td className="px-4 py-3">
+        <div
+          className="text-xs font-medium text-slate-800 max-w-[200px] truncate"
+          title={rep.pub.supplier}
+        >
+          {rep.pub.supplier || "—"}
+        </div>
+        <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
+          {rep.excelRefCount} ref{rep.excelRefCount === 1 ? "" : "s"}
+        </div>
+      </td>
+
+      <td className="px-4 py-3 whitespace-nowrap">
+        <div
+          className={`text-xs font-medium ${
+            rep.operatorDisplay === "Pending"
+              ? "text-slate-400"
+              : "text-slate-800"
+          }`}
+        >
+          {rep.operatorDisplay}
+        </div>
+      </td>
+
+      <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+        {rep.excelTotalQty.toLocaleString()}
+      </td>
+
+      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">
+        {rep.hasVerifiedAttempt ? (
+          <>
+            <div className="font-semibold text-slate-900">
+              {rep.scannedTotalQty.toLocaleString()}
+            </div>
+            {rep.pub.modifiedAfterScanning &&
+            rep.originalScannedTotalQty !== rep.scannedTotalQty ? (
+              <div className="text-[11px] text-amber-700">
+                Orig: {rep.originalScannedTotalQty.toLocaleString()}
+              </div>
+            ) : rep.scannedBoxCount > 0 ? (
+              <div className="text-[11px] text-slate-400">
+                {rep.scannedBoxCount} box{rep.scannedBoxCount === 1 ? "" : "es"}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <span className="text-slate-400">—</span>
+        )}
+      </td>
+
+      <td
+        className={`px-4 py-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${diffColor}`}
+      >
+        {rep.hasVerifiedAttempt ? (
+          <>
+            {rep.difference > 0 ? "+" : ""}
+            {rep.difference.toLocaleString()}
+          </>
+        ) : (
+          <span className="font-normal text-slate-400">—</span>
+        )}
+      </td>
+
+      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">
+        {rep.isStockPosted || rep.addedToStock1 > 0 ? (
+          <span className="font-semibold text-emerald-700">
+            +{rep.addedToStock1.toLocaleString()}
+          </span>
+        ) : (
+          <span className="text-slate-400">0</span>
+        )}
+      </td>
+
+      <td className="px-4 py-3 whitespace-nowrap">
+        <div className={`inline-flex items-center gap-1.5 text-xs font-semibold ${status.tone}`}>
+          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${status.dot}`} />
+          <span>{status.label}</span>
+        </div>
+        {rep.pub.modifiedAfterScanning && (
+          <div className="text-[11px] font-semibold text-amber-700 mt-0.5">
+            Modified After Scanning
+          </div>
+        )}
+      </td>
+
+      <td
+        className="px-4 py-3 text-right whitespace-nowrap print:hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="inline-flex items-center justify-end gap-1.5">
+          <button
+            type="button"
+            onClick={() => onOpenReport(rep.pub.id)}
+            className="px-2.5 py-1 text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50/70 rounded-md transition-colors cursor-pointer"
+          >
+            View
+          </button>
+          <button
+            type="button"
+            onClick={() => onDownloadPdf(rep)}
+            disabled={isDownloadingPdf}
+            className="px-2.5 py-1 text-xs font-medium text-slate-700 hover:text-rose-700 border border-slate-200 hover:border-rose-200 hover:bg-rose-50/60 rounded-md inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+            title={`Download PDF report for ${rep.pub.invoiceNumber}`}
+          >
+            <FileDown className="w-3.5 h-3.5" />
+            <span>{isDownloadingPdf ? "…" : "PDF"}</span>
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+interface DetailLineRowProps {
+  index: number;
+  line: ReportLineRow;
+  hasVerifiedAttempt: boolean;
+  canEdit: boolean;
+  isEditing: boolean;
+  onEdit: (line: ReportLineRow) => void;
 }
+
+const DetailLineRow = memo(function DetailLineRow({
+  index,
+  line,
+  hasVerifiedAttempt,
+  canEdit,
+  isEditing,
+  onEdit
+}: DetailLineRowProps) {
+  const status = getLineStatusDisplay(line.status, hasVerifiedAttempt);
+  const diffTone = !hasVerifiedAttempt
+    ? "text-slate-400"
+    : line.difference === 0
+    ? "text-emerald-700"
+    : line.difference < 0
+    ? "text-rose-700"
+    : "text-amber-700";
+
+  const rowDiscrepancyAccent =
+    !hasVerifiedAttempt || line.difference === 0
+      ? "border-l-2 border-l-transparent"
+      : line.difference < 0
+      ? "border-l-2 border-l-rose-400 bg-rose-50/25"
+      : "border-l-2 border-l-amber-400 bg-amber-50/25";
+
+  return (
+    <tr className={`hover:bg-slate-50/80 transition-colors ${rowDiscrepancyAccent}`}>
+      <td className="px-3.5 py-2.5 font-mono tabular-nums text-slate-400">
+        {index + 1}
+      </td>
+      <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">
+        {line.reference}
+      </td>
+      <td
+        className="px-3.5 py-2.5 text-slate-600 max-w-[240px] truncate"
+        title={line.description}
+      >
+        {line.description || "—"}
+      </td>
+      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+        {line.excelQty.toLocaleString()}
+      </td>
+      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+        {hasVerifiedAttempt ? (
+          <>
+            <div className="font-semibold text-slate-900">
+              {line.scannedQty.toLocaleString()}
+            </div>
+            {line.modifiedAfterScanning &&
+            typeof line.originalScannedQty === "number" ? (
+              <div className="text-[11px] text-amber-700">
+                Orig: {line.originalScannedQty.toLocaleString()}
+              </div>
+            ) : line.boxCount > 0 ? (
+              <div className="text-[11px] text-slate-400">
+                {line.boxCount} box{line.boxCount > 1 ? "es" : ""}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <span className="text-slate-400">—</span>
+        )}
+      </td>
+      <td
+        className={`px-3.5 py-2.5 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${diffTone}`}
+      >
+        {hasVerifiedAttempt ? (
+          <>
+            {line.difference > 0 ? "+" : ""}
+            {line.difference.toLocaleString()}
+          </>
+        ) : (
+          <span className="font-normal">Pending</span>
+        )}
+      </td>
+      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+        {line.addedToStock1 > 0 ? (
+          <span className="font-semibold text-emerald-700">
+            +{line.addedToStock1.toLocaleString()}
+          </span>
+        ) : (
+          <span className="text-slate-400">0</span>
+        )}
+      </td>
+      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+        {line.stock1Before !== null && line.stock1After !== null
+          ? `${line.stock1Before.toLocaleString()} → ${line.stock1After.toLocaleString()}`
+          : "—"}
+      </td>
+      <td className="px-3.5 py-2.5 whitespace-nowrap">
+        <div className={`text-xs font-semibold ${status.tone}`}>{status.label}</div>
+        {line.modifiedAfterScanning && (
+          <div className="text-[11px] text-amber-700">Modified After Scanning</div>
+        )}
+      </td>
+      {canEdit && (
+        <td className="px-3.5 py-2.5 text-right whitespace-nowrap print:hidden">
+          <button
+            type="button"
+            disabled={isEditing}
+            onClick={() => onEdit(line)}
+            className="px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-50 border border-amber-200 rounded-md inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+            title={`Edit ${line.reference} posted quantity and adjust Stock 1`}
+          >
+            <Pencil className="w-3 h-3" />
+            <span>{isEditing ? "Saving…" : "Edit"}</span>
+          </button>
+        </td>
+      )}
+    </tr>
+  );
+});
 
 export default function MeshVerificationReportWorkspace({
   meshExcelInvoices,
@@ -112,330 +422,182 @@ export default function MeshVerificationReportWorkspace({
   const isManagerOrSupervisor =
     currentUser.role === "admin" || currentUser.role === "supervisor";
 
-  const [privateMap, setPrivateMap] = useState<Record<string, MeshExcelInvoicePrivate | null>>({});
+  const [privateMap, setPrivateMap] = useState<
+    Record<string, MeshExcelInvoicePrivate | null>
+  >({});
   const [loadingPrivateMap, setLoadingPrivateMap] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<
-    "ALL" | "POSTED" | "EXACT_MATCH" | "DISCREPANCY" | "PENDING" | "RECOVERY"
-  >("ALL");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [statusFilter, setStatusFilter] = useState<ReportStatusFilter>("ALL");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const [recoveringId, setRecoveringId] = useState<string | null>(null);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
   const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [editingRefKey, setEditingRefKey] = useState<string | null>(null);
 
-  // Build quick transaction lookup by ID for exact Stock 1 Before -> After audit traceability
-  const txById = useMemo(() => {
-    const map = new Map<string, InventoryTransaction>();
-    for (const tx of transactions) {
-      if (tx.id) map.set(tx.id, tx);
-    }
-    return map;
-  }, [transactions]);
-
-  const loadAllPrivateDocs = useCallback(
-    async (forceRefresh = false) => {
-      if (!isManagerOrSupervisor || meshExcelInvoices.length === 0) return;
-      const targets = forceRefresh
-        ? meshExcelInvoices
-        : meshExcelInvoices.filter((inv) => !(inv.id in privateMap));
-      if (targets.length === 0) return;
-
-      setLoadingPrivateMap(true);
-      try {
-        const entries = await Promise.all(
-          targets.map(async (inv) => {
-            try {
-              const priv = await fetchManagerExpectedInvoice(inv.id, currentUser);
-              return [inv.id, priv] as const;
-            } catch {
-              return [inv.id, null] as const;
-            }
-          })
-        );
-        setPrivateMap((prev) => {
-          const next = { ...prev };
-          for (const [id, doc] of entries) {
-            next[id] = doc;
-          }
-          return next;
-        });
-      } finally {
-        setLoadingPrivateMap(false);
-      }
-    },
-    [isManagerOrSupervisor, meshExcelInvoices, currentUser, privateMap]
-  );
-
-  // Automatically fetch private expected/posting documents for any invoice not yet cached,
-  // and refresh a selected invoice whenever its status or stockPosted flag changes.
-  const invoiceSignature = useMemo(
-    () =>
-      meshExcelInvoices
-        .map((i) => `${i.id}:${i.status}:${i.stockPosted ? 1 : 0}:${i.latestAttemptNumber || 0}`)
-        .join("|"),
-    [meshExcelInvoices]
-  );
+  // Differential cache & in-flight deduplication refs to eliminate redundant N+1 Firestore reads
+  const fetchedSignaturesRef = useRef<Record<string, string>>({});
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!isManagerOrSupervisor || meshExcelInvoices.length === 0) return;
-    let cancelled = false;
-    setLoadingPrivateMap(true);
-    Promise.all(
-      meshExcelInvoices.map(async (inv) => {
-        try {
-          const priv = await fetchManagerExpectedInvoice(inv.id, currentUser);
-          return [inv.id, priv] as const;
-        } catch {
-          return [inv.id, null] as const;
-        }
-      })
-    )
-      .then((entries) => {
-        if (cancelled) return;
-        const next: Record<string, MeshExcelInvoicePrivate | null> = {};
-        for (const [id, doc] of entries) {
-          next[id] = doc;
-        }
-        setPrivateMap(next);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingPrivateMap(false);
-      });
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
     };
-  }, [invoiceSignature, isManagerOrSupervisor, currentUser]);
+  }, []);
 
-  // Compute complete reconciliation report for every Excel invoice
-  const allReports = useMemo<ComputedInvoiceReport[]>(() => {
-    return meshExcelInvoices.map((pub) => {
-      const priv = privateMap[pub.id] || null;
-      const latestAttempt = pub.latestVerification || null;
-      const isStockPosted =
-        pub.stockPosted === true ||
-        pub.status === "stock_posted" ||
-        pub.status === "approved" ||
-        priv?.stockPostingStatus === "posted";
-      const needsRecovery =
-        !isStockPosted &&
-        (pub.status === "needs_review" ||
-          pub.status === "stock_posting" ||
-          priv?.stockPostingStatus === "partial_failure" ||
-          priv?.stockPostingStatus === "posting");
+  // Build per-invoice signature snapshot so we only fetch newly added or changed invoices
+  const invoiceSignatures = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const inv of meshExcelInvoices) {
+      map[inv.id] = buildInvoiceCacheSignature(inv);
+    }
+    return map;
+  }, [meshExcelInvoices]);
 
-      const expectedLines = priv?.expectedLines || [];
-      const comparison = computeMeshExcelComparison(expectedLines, latestAttempt, references);
+  const fetchPrivateInvoices = useCallback(
+    async (idsToFetch: string[], force = false) => {
+      if (!isManagerOrSupervisor || idsToFetch.length === 0) return;
 
-      // Map posted per-reference records (from private doc + fallback to matching transactions)
-      const postedByRef = new Map<
-        string,
-        { addedQty: number; stock1Before: number | null; stock1After: number | null }
-      >();
-      for (const rec of priv?.postedReferences || []) {
-        const code = rec.reference.trim().toUpperCase();
-        postedByRef.set(code, {
-          addedQty: Number(rec.addedQty) || 0,
-          stock1Before: typeof rec.stock1Before === "number" ? rec.stock1Before : null,
-          stock1After: typeof rec.stock1After === "number" ? rec.stock1After : null
-        });
+      const deduped = force
+        ? Array.from(new Set(idsToFetch))
+        : idsToFetch.filter((id) => !inFlightIdsRef.current.has(id));
+      if (deduped.length === 0) return;
+
+      for (const id of deduped) {
+        inFlightIdsRef.current.add(id);
       }
+      setLoadingPrivateMap(true);
+      setSyncError(null);
 
-      // Also cross-check stockOperationIds if postedReferences was empty (legacy approved docs)
-      if (postedByRef.size === 0 && priv?.stockOperationIds && priv.stockOperationIds.length > 0) {
-        for (const opId of priv.stockOperationIds) {
-          const tx = txById.get(opId);
-          if (tx && tx.reference) {
-            const code = tx.reference.trim().toUpperCase();
-            postedByRef.set(code, {
-              addedQty: Number(tx.quantity) || 0,
-              stock1Before: typeof tx.stock1Before === "number" ? tx.stock1Before : null,
-              stock1After: typeof tx.stock1After === "number" ? tx.stock1After : null
-            });
+      try {
+        const fetched = await fetchManagerExpectedInvoicesBatch(deduped, currentUser);
+        if (!mountedRef.current) return;
+
+        setPrivateMap((prev) => ({ ...prev, ...fetched }));
+        for (const id of deduped) {
+          if (invoiceSignatures[id]) {
+            fetchedSignaturesRef.current[id] = invoiceSignatures[id];
           }
         }
-      }
-
-      const approvedByRef = new Map<string, number>();
-      for (const appLine of priv?.approvedLines || []) {
-        approvedByRef.set(appLine.reference.trim().toUpperCase(), Number(appLine.approvedQty) || 0);
-      }
-
-      const adjustedMap = pub.adjustedReferenceTotals || {};
-      const latestAdjByRef = new Map<string, { stock1Before: number; stock1After: number }>();
-      for (const adj of pub.postScanAdjustments || []) {
-        const code = adj.reference.trim().toUpperCase();
-        latestAdjByRef.set(code, {
-          stock1Before: adj.stock1Before,
-          stock1After: adj.stock1After
-        });
-      }
-
-      const lines: ReportLineRow[] = comparison.rows.map((row) => {
-        const code = row.reference.trim().toUpperCase();
-        const postedInfo = postedByRef.get(code);
-        const hasAdjusted = typeof adjustedMap[code] === "number";
-        const latestAdj = latestAdjByRef.get(code);
-
-        let initialAdded = 0;
-        if (postedInfo) {
-          initialAdded = postedInfo.addedQty;
-        } else if (isStockPosted) {
-          initialAdded = approvedByRef.get(code) ?? row.verifiedQty;
-        }
-
-        const effectiveQty = hasAdjusted ? adjustedMap[code] : row.verifiedQty;
-        const addedToStock1 = hasAdjusted ? adjustedMap[code] : initialAdded;
-        const effectiveDiff = effectiveQty - row.expectedQty;
-
-        let effectiveStatus: MeshExcelComparisonRow["status"] = row.status;
-        if (hasAdjusted) {
-          if (row.expectedQty === 0 && effectiveQty > 0) effectiveStatus = "unexpected";
-          else if (effectiveQty === row.expectedQty) effectiveStatus = "match";
-          else if (effectiveQty === 0 && row.expectedQty > 0) effectiveStatus = "missing";
-          else if (effectiveQty < row.expectedQty) effectiveStatus = "insufficient";
-          else effectiveStatus = "excess";
-        }
-
-        const stock1Before = postedInfo?.stock1Before ?? latestAdj?.stock1Before ?? null;
-        const stock1After = latestAdj?.stock1After ?? postedInfo?.stock1After ?? null;
-
-        return {
-          reference: code,
-          description: row.description,
-          excelQty: row.expectedQty,
-          scannedQty: effectiveQty,
-          originalScannedQty: row.verifiedQty,
-          difference: effectiveDiff,
-          addedToStock1,
-          stock1Before,
-          stock1After,
-          boxCount: row.verifiedBoxCount,
-          status: effectiveStatus,
-          modifiedAfterScanning: hasAdjusted
-        };
-      });
-
-      const excelTotalQty = priv?.expectedTotalQuantity ?? comparison.totalExpectedQty;
-      const scannedBoxCount = latestAttempt?.totalBoxes ?? 0;
-      const hasAnyPostScanAdjustment =
-        Boolean(pub.modifiedAfterScanning) && Object.keys(adjustedMap).length > 0;
-
-      const scannedTotalQty = hasAnyPostScanAdjustment
-        ? lines.reduce((sum, l) => sum + l.scannedQty, 0)
-        : latestAttempt?.totalQuantity ?? comparison.totalVerifiedQty;
-
-      const difference = latestAttempt ? scannedTotalQty - excelTotalQty : -excelTotalQty;
-
-      let addedToStock1 = 0;
-      if (hasAnyPostScanAdjustment) {
-        addedToStock1 = lines.reduce((sum, l) => sum + l.addedToStock1, 0);
-      } else if (postedByRef.size > 0) {
-        addedToStock1 = Array.from(postedByRef.values()).reduce((sum, p) => sum + p.addedQty, 0);
-      } else if (isStockPosted) {
-        addedToStock1 = priv?.approvedTotalQuantity ?? scannedTotalQty;
-      }
-
-      const hasVerifiedAttempt = Boolean(latestAttempt);
-      const allLinesMatch = lines.length > 0 && lines.every((l) => l.status === "match");
-      const isExactMatch = hasVerifiedAttempt && (hasAnyPostScanAdjustment ? allLinesMatch : comparison.isExactMatch);
-      const hasDiscrepancy = hasVerifiedAttempt && !isExactMatch;
-
-      return {
-        pub,
-        priv,
-        excelTotalQty,
-        excelRefCount: expectedLines.length,
-        scannedTotalQty,
-        scannedBoxCount,
-        difference,
-        addedToStock1,
-        isStockPosted,
-        isExactMatch,
-        hasDiscrepancy,
-        needsRecovery,
-        lines
-      };
-    });
-  }, [meshExcelInvoices, privateMap, references, txById]);
-
-  const filteredReports = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return allReports.filter((rep) => {
-      if (statusFilter === "POSTED" && !rep.isStockPosted) return false;
-      if (statusFilter === "EXACT_MATCH" && !rep.isExactMatch) return false;
-      if (statusFilter === "DISCREPANCY" && !rep.hasDiscrepancy) return false;
-      if (
-        statusFilter === "PENDING" &&
-        (rep.isStockPosted || rep.needsRecovery || rep.pub.status === "rejected")
-      ) {
-        return false;
-      }
-      if (statusFilter === "RECOVERY" && !rep.needsRecovery) return false;
-
-      if (dateFrom && (rep.pub.invoiceDate || "") < dateFrom) return false;
-      if (dateTo && (rep.pub.invoiceDate || "") > dateTo) return false;
-
-      if (q) {
-        const matchesMeta =
-          (rep.pub.invoiceNumber || "").toLowerCase().includes(q) ||
-          (rep.pub.supplier || "").toLowerCase().includes(q) ||
-          (rep.pub.confirmedBy || "").toLowerCase().includes(q) ||
-          (rep.pub.approvedBy || "").toLowerCase().includes(q) ||
-          (rep.pub.latestVerification?.operatorName || "").toLowerCase().includes(q) ||
-          (rep.pub.originalFilename || "").toLowerCase().includes(q);
-        const matchesRef = rep.lines.some(
-          (l) =>
-            l.reference.toLowerCase().includes(q) ||
-            l.description.toLowerCase().includes(q)
+      } catch (err: any) {
+        if (!mountedRef.current) return;
+        setSyncError(
+          err?.message || "Could not load expected Excel line details. Click Refresh to retry."
         );
-        if (!matchesMeta && !matchesRef) return false;
+      } finally {
+        for (const id of deduped) {
+          inFlightIdsRef.current.delete(id);
+        }
+        if (mountedRef.current && inFlightIdsRef.current.size === 0) {
+          setLoadingPrivateMap(false);
+        }
       }
+    },
+    [isManagerOrSupervisor, currentUser, invoiceSignatures]
+  );
 
-      return true;
-    });
-  }, [allReports, searchQuery, statusFilter, dateFrom, dateTo]);
-
-  // Global KPI totals across filtered reports
-  const kpis = useMemo(() => {
-    let totalExcel = 0;
-    let totalScanned = 0;
-    let totalAddedS1 = 0;
-    let postedCount = 0;
-    let discrepancyCount = 0;
-    let pendingCount = 0;
-    let recoveryCount = 0;
-
-    for (const rep of filteredReports) {
-      totalExcel += rep.excelTotalQty;
-      totalScanned += rep.scannedTotalQty;
-      totalAddedS1 += rep.addedToStock1;
-      if (rep.isStockPosted) postedCount++;
-      else if (rep.needsRecovery) recoveryCount++;
-      else if (rep.pub.status !== "rejected") pendingCount++;
-      if (rep.hasDiscrepancy) discrepancyCount++;
+  // Automatically fetch ONLY missing or signature-changed private documents
+  useEffect(() => {
+    if (!isManagerOrSupervisor) return;
+    if (meshExcelInvoices.length === 0) {
+      setPrivateMap({});
+      fetchedSignaturesRef.current = {};
+      return;
     }
 
-    return {
-      totalInvoices: filteredReports.length,
-      totalExcel,
-      totalScanned,
-      netDiff: totalScanned - totalExcel,
-      totalAddedS1,
-      postedCount,
-      discrepancyCount,
-      pendingCount,
-      recoveryCount
-    };
-  }, [filteredReports]);
+    const staleIds = getStaleInvoiceIds(
+      meshExcelInvoices,
+      fetchedSignaturesRef.current,
+      false
+    );
+    if (staleIds.length > 0) {
+      void fetchPrivateInvoices(staleIds, false);
+    }
+  }, [meshExcelInvoices, isManagerOrSupervisor, fetchPrivateInvoices]);
+
+  const handleRefreshAll = useCallback(() => {
+    const allIds = meshExcelInvoices.map((inv) => inv.id);
+    if (selectedInvoiceId) {
+      void fetchPrivateInvoices([selectedInvoiceId], true);
+      return;
+    }
+    void fetchPrivateInvoices(allIds, true);
+  }, [meshExcelInvoices, selectedInvoiceId, fetchPrivateInvoices]);
+
+  // Index only transactions actually referenced by legacy private stockOperationIds
+  const relevantTxMap = useMemo(
+    () => buildRelevantTransactionMap(transactions, privateMap),
+    [transactions, privateMap]
+  );
+
+  // Compute all invoice reconciliation reports (single source of truth)
+  const allReports = useMemo<ComputedInvoiceReport[]>(() => {
+    return meshExcelInvoices.map((pub) =>
+      computeSingleInvoiceReport(pub, privateMap[pub.id] || null, references, relevantTxMap)
+    );
+  }, [meshExcelInvoices, privateMap, references, relevantTxMap]);
+
+  // Single-pass tab counts (replaces 5 separate .filter() calls per render)
+  const tabCounts = useMemo(() => computeTabCounts(allReports), [allReports]);
+
+  // Fast filtered reports using deferred search query & precomputed search index
+  const filteredReports = useMemo(
+    () =>
+      filterInvoiceReports(allReports, {
+        searchQuery: deferredSearchQuery,
+        statusFilter,
+        dateFrom,
+        dateTo
+      }),
+    [allReports, deferredSearchQuery, statusFilter, dateFrom, dateTo]
+  );
+
+  // Reset to page 1 whenever active filters change
+  useEffect(() => {
+    setPage(1);
+  }, [deferredSearchQuery, statusFilter, dateFrom, dateTo, pageSize]);
+
+  // Paginated slice for fast DOM rendering on large datasets (KPIs & footer still reflect ALL matching invoices)
+  const paginated = useMemo(
+    () => paginateReports(filteredReports, page, pageSize),
+    [filteredReports, page, pageSize]
+  );
+
+  // Executive KPIs across all matching filtered reports
+  const kpis = useMemo(() => computeReportKpis(filteredReports), [filteredReports]);
 
   const selectedReport = useMemo(
-    () => allReports.find((r) => r.pub.id === selectedInvoiceId) || null,
+    () =>
+      selectedInvoiceId
+        ? allReports.find((r) => r.pub.id === selectedInvoiceId) || null
+        : null,
     [allReports, selectedInvoiceId]
   );
 
-  const handleExportMasterCsv = () => {
+  const hasActiveFilters = Boolean(
+    searchQuery || statusFilter !== "ALL" || dateFrom || dateTo
+  );
+
+  const handleResetFilters = useCallback(() => {
+    setSearchQuery("");
+    setStatusFilter("ALL");
+    setDateFrom("");
+    setDateTo("");
+    setPage(1);
+  }, []);
+
+  const handleOpenReport = useCallback((invoiceId: string) => {
+    setSelectedInvoiceId(invoiceId);
+  }, []);
+
+  const handleExportMasterCsv = useCallback(() => {
     if (filteredReports.length === 0) {
       Swal.fire({
         icon: "info",
@@ -444,402 +606,309 @@ export default function MeshVerificationReportWorkspace({
       });
       return;
     }
-
-    const headers = [
-      "Invoice Number",
-      "Invoice Date",
-      "Supplier",
-      "Excel File",
-      "Manager Uploaded By",
-      "Operator Validated By",
-      "Invoice Status",
-      "Reference",
-      "Description",
-      "Manager Excel Qty (PCS)",
-      "Operator Scanned Qty (PCS)",
-      "Difference (Scan - Excel)",
-      "Added to Stock 1 (PCS)",
-      "Stock 1 Before",
-      "Stock 1 After",
-      "Line Status",
-      "Discrepancy / Verification Note"
-    ];
-
-    const rows: (string | number | null | undefined)[][] = [];
-    for (const rep of filteredReports) {
-      const note =
-        rep.priv?.approvalComment ||
-        rep.pub.latestVerification?.discrepancyNote ||
-        rep.pub.latestVerification?.notes ||
-        "";
-      const operatorName =
-        rep.pub.approvedBy || rep.pub.latestVerification?.operatorName || "Pending";
-      const invStatus = rep.isStockPosted
-        ? "STOCK 1 POSTED"
-        : rep.needsRecovery
-        ? "NEEDS RECOVERY"
-        : rep.pub.status.toUpperCase();
-
-      if (rep.lines.length > 0) {
-        for (const line of rep.lines) {
-          rows.push([
-            rep.pub.invoiceNumber,
-            rep.pub.invoiceDate,
-            rep.pub.supplier,
-            rep.pub.originalFilename,
-            rep.pub.confirmedBy,
-            operatorName,
-            invStatus,
-            line.reference,
-            line.description,
-            line.excelQty,
-            line.scannedQty,
-            line.difference,
-            line.addedToStock1,
-            line.stock1Before ?? "",
-            line.stock1After ?? "",
-            line.status.toUpperCase(),
-            note
-          ]);
-        }
-      } else {
-        rows.push([
-          rep.pub.invoiceNumber,
-          rep.pub.invoiceDate,
-          rep.pub.supplier,
-          rep.pub.originalFilename,
-          rep.pub.confirmedBy,
-          operatorName,
-          invStatus,
-          "",
-          "",
-          rep.excelTotalQty,
-          rep.scannedTotalQty,
-          rep.difference,
-          rep.addedToStock1,
-          "",
-          "",
-          "PENDING",
-          note
-        ]);
-      }
-    }
-
-    triggerCsvDownload(
+    const csv = buildMasterReportCsvContent(filteredReports);
+    triggerCsvFileDownload(
       `EPP_NATUR_Mesh_Verification_Report_${getMoroccoTodayDateString()}.csv`,
-      headers,
-      rows
+      csv
     );
-  };
+  }, [filteredReports]);
 
-  const handleExportSingleInvoiceCsv = (rep: ComputedInvoiceReport) => {
-    const headers = [
-      "Invoice Number",
-      "Invoice Date",
-      "Supplier",
-      "Reference",
-      "Description",
-      "Manager Excel Qty (PCS)",
-      "Operator Scanned Qty (PCS)",
-      "Scanned Boxes",
-      "Difference (Scan - Excel)",
-      "Added to Stock 1 (PCS)",
-      "Stock 1 Before",
-      "Stock 1 After",
-      "Line Status"
-    ];
-    const rows = rep.lines.map((line) => [
-      rep.pub.invoiceNumber,
-      rep.pub.invoiceDate,
-      rep.pub.supplier,
-      line.reference,
-      line.description,
-      line.excelQty,
-      line.scannedQty,
-      line.boxCount,
-      line.difference,
-      line.addedToStock1,
-      line.stock1Before ?? "",
-      line.stock1After ?? "",
-      line.status.toUpperCase()
-    ]);
-    rows.push([
-      rep.pub.invoiceNumber,
-      "",
-      "TOTAL",
-      `${rep.lines.length} REFS`,
-      "",
-      rep.excelTotalQty,
-      rep.scannedTotalQty,
-      rep.scannedBoxCount,
-      rep.difference,
-      rep.addedToStock1,
-      "",
-      "",
-      rep.isExactMatch ? "EXACT MATCH" : rep.hasDiscrepancy ? "WITH DIFFERENCES" : "PENDING"
-    ]);
-    triggerCsvDownload(
+  const handleExportSingleInvoiceCsv = useCallback((rep: ComputedInvoiceReport) => {
+    const csv = buildSingleInvoiceCsvContent(rep);
+    triggerCsvFileDownload(
       `Verification_Report_${rep.pub.invoiceNumber}_${getMoroccoTodayDateString()}.csv`,
-      headers,
-      rows
+      csv
     );
-  };
+  }, []);
 
-  const handleDownloadInvoicePdf = async (rep: ComputedInvoiceReport) => {
-    setDownloadingPdfId(rep.pub.id);
-    try {
-      let reportToExport = rep;
-      // Ensure private expected lines & posted audit records are loaded before building the PDF
-      if (!rep.priv) {
-        try {
-          const freshPriv = await fetchManagerExpectedInvoice(rep.pub.id, currentUser);
-          if (freshPriv) {
-            setPrivateMap((prev) => ({ ...prev, [rep.pub.id]: freshPriv }));
-            const latestAttempt = rep.pub.latestVerification || null;
-            const comp = computeMeshExcelComparison(freshPriv.expectedLines || [], latestAttempt, references);
-            const postedByRef = new Map<
-              string,
-              { addedQty: number; stock1Before: number | null; stock1After: number | null }
-            >();
-            for (const rec of freshPriv.postedReferences || []) {
-              postedByRef.set(rec.reference.trim().toUpperCase(), {
-                addedQty: Number(rec.addedQty) || 0,
-                stock1Before: typeof rec.stock1Before === "number" ? rec.stock1Before : null,
-                stock1After: typeof rec.stock1After === "number" ? rec.stock1After : null
-              });
-            }
-            const approvedByRef = new Map<string, number>();
-            for (const appLine of freshPriv.approvedLines || []) {
-              approvedByRef.set(appLine.reference.trim().toUpperCase(), Number(appLine.approvedQty) || 0);
-            }
-            const isPosted =
-              rep.pub.stockPosted === true ||
-              rep.pub.status === "stock_posted" ||
-              rep.pub.status === "approved" ||
-              freshPriv.stockPostingStatus === "posted";
-            const adjustedMap = rep.pub.adjustedReferenceTotals || {};
-            const latestAdjByRef = new Map<string, { stock1Before: number; stock1After: number }>();
-            for (const adj of rep.pub.postScanAdjustments || []) {
-              const code = adj.reference.trim().toUpperCase();
-              latestAdjByRef.set(code, {
-                stock1Before: adj.stock1Before,
-                stock1After: adj.stock1After
-              });
-            }
-            const freshLines: ReportLineRow[] = comp.rows.map((row) => {
-              const code = row.reference.trim().toUpperCase();
-              const pInfo = postedByRef.get(code);
-              const hasAdjusted = typeof adjustedMap[code] === "number";
-              const latestAdj = latestAdjByRef.get(code);
-              const initialAdded = pInfo
-                ? pInfo.addedQty
-                : isPosted
-                ? approvedByRef.get(code) ?? row.verifiedQty
-                : 0;
-              const effectiveQty = hasAdjusted ? adjustedMap[code] : row.verifiedQty;
-              const addedToStock1 = hasAdjusted ? adjustedMap[code] : initialAdded;
-              const effectiveDiff = effectiveQty - row.expectedQty;
-
-              let effectiveStatus: MeshExcelComparisonRow["status"] = row.status;
-              if (hasAdjusted) {
-                if (row.expectedQty === 0 && effectiveQty > 0) effectiveStatus = "unexpected";
-                else if (effectiveQty === row.expectedQty) effectiveStatus = "match";
-                else if (effectiveQty === 0 && row.expectedQty > 0) effectiveStatus = "missing";
-                else if (effectiveQty < row.expectedQty) effectiveStatus = "insufficient";
-                else effectiveStatus = "excess";
+  const handleDownloadInvoicePdf = useCallback(
+    async (rep: ComputedInvoiceReport) => {
+      setDownloadingPdfId(rep.pub.id);
+      try {
+        let reportToExport = rep;
+        if (!rep.priv) {
+          try {
+            const freshPriv = await fetchManagerExpectedInvoice(rep.pub.id, currentUser);
+            if (freshPriv) {
+              setPrivateMap((prev) => ({ ...prev, [rep.pub.id]: freshPriv }));
+              if (invoiceSignatures[rep.pub.id]) {
+                fetchedSignaturesRef.current[rep.pub.id] = invoiceSignatures[rep.pub.id];
               }
-
-              return {
-                reference: code,
-                description: row.description,
-                excelQty: row.expectedQty,
-                scannedQty: effectiveQty,
-                originalScannedQty: row.verifiedQty,
-                difference: effectiveDiff,
-                addedToStock1,
-                stock1Before: pInfo?.stock1Before ?? latestAdj?.stock1Before ?? null,
-                stock1After: latestAdj?.stock1After ?? pInfo?.stock1After ?? null,
-                boxCount: row.verifiedBoxCount,
-                status: effectiveStatus,
-                modifiedAfterScanning: hasAdjusted
-              };
-            });
-            const excelTotal = freshPriv.expectedTotalQuantity ?? comp.totalExpectedQty;
-            const hasAnyPostScanAdjustment =
-              Boolean(rep.pub.modifiedAfterScanning) && Object.keys(adjustedMap).length > 0;
-            const scannedTotal = hasAnyPostScanAdjustment
-              ? freshLines.reduce((sum, l) => sum + l.scannedQty, 0)
-              : latestAttempt?.totalQuantity ?? comp.totalVerifiedQty;
-            const totalAdded = hasAnyPostScanAdjustment
-              ? freshLines.reduce((sum, l) => sum + l.addedToStock1, 0)
-              : postedByRef.size > 0
-              ? Array.from(postedByRef.values()).reduce((s, p) => s + p.addedQty, 0)
-              : isPosted
-              ? freshPriv.approvedTotalQuantity ?? scannedTotal
-              : 0;
-            const allLinesMatch = freshLines.length > 0 && freshLines.every((l) => l.status === "match");
-            const isExactMatch = Boolean(latestAttempt) && (hasAnyPostScanAdjustment ? allLinesMatch : comp.isExactMatch);
-            reportToExport = {
-              ...rep,
-              priv: freshPriv,
-              excelTotalQty: excelTotal,
-              excelRefCount: (freshPriv.expectedLines || []).length,
-              scannedTotalQty: scannedTotal,
-              difference: latestAttempt ? scannedTotal - excelTotal : -excelTotal,
-              addedToStock1: totalAdded,
-              isStockPosted: isPosted,
-              isExactMatch,
-              hasDiscrepancy: Boolean(latestAttempt) && !isExactMatch,
-              lines: freshLines
-            };
+              reportToExport = computeSingleInvoiceReport(
+                rep.pub,
+                freshPriv,
+                references,
+                relevantTxMap
+              );
+            }
+          } catch {
+            // Proceed with currently available data
           }
-        } catch {
-          // Proceed with currently available data
         }
+        await downloadMeshVerificationInvoicePdf(reportToExport);
+      } catch (err: any) {
+        Swal.fire({
+          icon: "error",
+          title: "PDF Generation Failed",
+          text: err?.message || "Could not generate PDF report for this invoice."
+        });
+      } finally {
+        setDownloadingPdfId(null);
       }
+    },
+    [currentUser, invoiceSignatures, references, relevantTxMap]
+  );
 
-      await downloadMeshVerificationInvoicePdf(reportToExport);
-    } catch (err: any) {
-      Swal.fire({
-        icon: "error",
-        title: "PDF Generation Failed",
-        text: err?.message || "Could not generate PDF report for this invoice."
+  const handleEditLineQuantity = useCallback(
+    async (rep: ComputedInvoiceReport, line: ReportLineRow) => {
+      const isPendingEditable =
+        !rep.isStockPosted &&
+        rep.pub.status === "operator_submitted" &&
+        rep.hasVerifiedAttempt;
+      if (!isManagerOrSupervisor || rep.isRejected || (!rep.isStockPosted && !isPendingEditable)) return;
+
+      const liveRef = references.find(
+        (r) => r.code.trim().toUpperCase() === line.reference
+      );
+      const currentStock1 = liveRef ? Number(liveRef.stock1) || 0 : null;
+      const safeRef = escapeHtml(line.reference);
+      const safeInvNum = escapeHtml(rep.pub.invoiceNumber);
+      const currentQty = rep.isStockPosted ? line.addedToStock1 : line.scannedQty;
+      const origScanQty = typeof line.originalScannedQty === "number" ? line.originalScannedQty : line.scannedQty;
+
+      const { value: formValues } = await Swal.fire({
+        title: `Edit ${safeRef} (${safeInvNum})`,
+        html: `
+          <div style="text-align:left;font-size:12px;color:#334155;line-height:1.5;font-family:monospace;">
+            <div style="padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:12px;">
+              <div><strong>Reference:</strong> ${safeRef}</div>
+              <div><strong>Excel Expected:</strong> ${line.excelQty.toLocaleString()} PCS</div>
+              <div><strong>Original Operator Scan:</strong> ${origScanQty.toLocaleString()} PCS</div>
+              <div><strong>${rep.isStockPosted ? "Current Approved Qty" : "Current Qty"}:</strong> <span style="color:#047857;font-weight:700;">${currentQty.toLocaleString()} PCS</span></div>
+              ${
+                currentStock1 !== null
+                  ? `<div><strong>Live Stock 1:</strong> ${currentStock1.toLocaleString()} PCS</div>`
+                  : ""
+              }
+            </div>
+            <label style="display:block;font-weight:700;margin-bottom:4px;font-size:11px;">
+              Corrected Quantity (PCS)
+            </label>
+            <input id="swal-edit-mesh-qty" type="number" min="0" step="1" value="${currentQty}"
+              style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;font-weight:700;margin-bottom:10px;box-sizing:border-box;" />
+            <label style="display:block;font-weight:700;margin-bottom:4px;font-size:11px;">
+              Reason for Modification *
+            </label>
+            <input id="swal-edit-mesh-reason" type="text" placeholder="e.g. Operator scanned duplicate box / wrong quantity"
+              style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;box-sizing:border-box;" />
+            <div style="margin-top:10px;padding:8px 10px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;color:#92400e;font-size:11px;font-family:sans-serif;">
+              ${
+                rep.isStockPosted
+                  ? "<strong>Automatic Stock 1 Update:</strong> Reducing removes the difference from Stock 1; increasing adds the difference. Marked as <strong>Modified After Scanning</strong>."
+                  : "<strong>Pending Manager Approval (0 Stock Change):</strong> Saves corrected quantity while preserving original operator scan. Stock 1 updates only on final approval. Marked as <strong>Modified After Scanning</strong>."
+              }
+            </div>
+          </div>
+        `,
+        focusConfirm: false,
+        showCancelButton: true,
+        confirmButtonColor: "#d97706",
+        cancelButtonColor: "#64748b",
+        confirmButtonText: rep.isStockPosted ? "Save & Update Stock 1" : "Save Correction",
+        preConfirm: () => {
+          const qtyInput = document.getElementById(
+            "swal-edit-mesh-qty"
+          ) as HTMLInputElement | null;
+          const reasonInput = document.getElementById(
+            "swal-edit-mesh-reason"
+          ) as HTMLInputElement | null;
+          const rawQty = qtyInput ? qtyInput.value.trim() : "";
+          const parsedQty = Number(rawQty);
+          const reason = reasonInput ? reasonInput.value.trim() : "";
+
+          if (rawQty === "" || !Number.isInteger(parsedQty) || parsedQty < 0) {
+            Swal.showValidationMessage("Enter a valid whole number (0 or greater).");
+            return false;
+          }
+          if (parsedQty === currentQty) {
+            Swal.showValidationMessage(
+              `Quantity is already ${currentQty.toLocaleString()} PCS.`
+            );
+            return false;
+          }
+          if (!reason) {
+            Swal.showValidationMessage(
+              "Please enter a reason for modifying this invoice after scanning."
+            );
+            return false;
+          }
+          return { newQuantity: parsedQty, reason };
+        }
       });
-    } finally {
-      setDownloadingPdfId(null);
-    }
-  };
 
-  const handleEditLineQuantity = async (rep: ComputedInvoiceReport, line: ReportLineRow) => {
-    if (!isManagerOrSupervisor || !rep.isStockPosted) return;
+      if (!formValues) return;
 
-    const liveRef = references.find((r) => r.code.trim().toUpperCase() === line.reference);
-    const currentStock1 = liveRef ? Number(liveRef.stock1) || 0 : null;
-
-    const { value: formValues } = await Swal.fire({
-      title: `Edit ${line.reference} (Invoice ${rep.pub.invoiceNumber})`,
-      html: `
-        <div style="text-align:left;font-size:12px;color:#334155;line-height:1.5;font-family:monospace;">
-          <div style="padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:12px;">
-            <div><strong>Reference:</strong> ${line.reference}</div>
-            <div><strong>Manager Excel Qty:</strong> ${line.excelQty.toLocaleString()} PCS</div>
-            <div><strong>Current Posted Qty:</strong> <span style="color:#047857;font-weight:700;">${line.addedToStock1.toLocaleString()} PCS</span></div>
-            ${currentStock1 !== null ? `<div><strong>Live Stock 1 Balance:</strong> ${currentStock1.toLocaleString()} PCS</div>` : ""}
-          </div>
-          <label style="display:block;font-weight:700;margin-bottom:4px;text-transform:uppercase;font-size:11px;">
-            Corrected Quantity (PCS)
-          </label>
-          <input id="swal-edit-mesh-qty" type="number" min="0" step="1" value="${line.addedToStock1}"
-            style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;font-weight:700;margin-bottom:10px;box-sizing:border-box;" />
-          <label style="display:block;font-weight:700;margin-bottom:4px;text-transform:uppercase;font-size:11px;">
-            Reason for Modification *
-          </label>
-          <input id="swal-edit-mesh-reason" type="text" placeholder="e.g. Operator scanned duplicate box / wrong quantity"
-            style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;box-sizing:border-box;" />
-          <div style="margin-top:10px;padding:8px 10px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;color:#92400e;font-size:11px;font-family:sans-serif;">
-            <strong>Automatic Stock 1 Update:</strong> Reducing the quantity removes the difference from Stock 1; increasing adds the difference to Stock 1. This invoice will be marked <strong>"Modified After Scanning"</strong>.
-          </div>
-        </div>
-      `,
-      focusConfirm: false,
-      showCancelButton: true,
-      confirmButtonColor: "#d97706",
-      cancelButtonColor: "#64748b",
-      confirmButtonText: "Save & Update Stock 1",
-      preConfirm: () => {
-        const qtyInput = document.getElementById("swal-edit-mesh-qty") as HTMLInputElement | null;
-        const reasonInput = document.getElementById("swal-edit-mesh-reason") as HTMLInputElement | null;
-        const rawQty = qtyInput ? qtyInput.value.trim() : "";
-        const parsedQty = Number(rawQty);
-        const reason = reasonInput ? reasonInput.value.trim() : "";
-
-        if (rawQty === "" || !Number.isInteger(parsedQty) || parsedQty < 0) {
-          Swal.showValidationMessage("Enter a valid whole number (0 or greater).");
-          return false;
+      const editKey = `${rep.pub.id}::${line.reference}`;
+      const requestId = `mxl-edit-${rep.pub.id}-${line.reference}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setEditingRefKey(editKey);
+      try {
+        if (rep.isStockPosted) {
+          const res = await editPostedMeshExcelReferenceQuantity({
+            invoiceId: rep.pub.id,
+            reference: line.reference,
+            newQuantity: formValues.newQuantity,
+            reason: formValues.reason,
+            actingUser: currentUser,
+            requestId
+          });
+          await fetchPrivateInvoices([rep.pub.id], true);
+          const deltaStr =
+            res.adjustment.delta > 0
+              ? `+${res.adjustment.delta.toLocaleString()}`
+              : res.adjustment.delta.toLocaleString();
+          Swal.fire({
+            icon: "success",
+            title: "Invoice & Stock 1 Updated",
+            text: `${line.reference} updated from ${res.adjustment.oldQty.toLocaleString()} to ${res.adjustment.newQty.toLocaleString()} PCS (${deltaStr} PCS). Stock 1: ${res.stock1Before.toLocaleString()} → ${res.stock1After.toLocaleString()} PCS. Marked "Modified After Scanning".`,
+            confirmButtonColor: "#059669"
+          });
+        } else {
+          const res = await editPendingMeshExcelReferenceQuantity({
+            invoiceId: rep.pub.id,
+            reference: line.reference,
+            newQuantity: formValues.newQuantity,
+            reason: formValues.reason,
+            actingUser: currentUser,
+            requestId
+          });
+          await fetchPrivateInvoices([rep.pub.id], true);
+          Swal.fire({
+            icon: "success",
+            title: "Pending Invoice Corrected",
+            text: `${line.reference} updated from ${res.adjustment.oldQty.toLocaleString()} to ${res.adjustment.newQty.toLocaleString()} PCS (0 stock posted until Manager approval). Marked "Modified After Scanning".`,
+            confirmButtonColor: "#059669"
+          });
         }
-        if (parsedQty === line.addedToStock1) {
-          Swal.showValidationMessage(`Quantity is already ${line.addedToStock1.toLocaleString()} PCS.`);
-          return false;
-        }
-        if (!reason) {
-          Swal.showValidationMessage("Please enter a reason for modifying this invoice after scanning.");
-          return false;
-        }
-        return { newQuantity: parsedQty, reason };
+      } catch (err: any) {
+        Swal.fire({
+          icon: "error",
+          title: "Modification Blocked",
+          text: err?.message || "Could not update invoice quantity."
+        });
+      } finally {
+        setEditingRefKey(null);
       }
-    });
+    },
+    [isManagerOrSupervisor, references, currentUser, fetchPrivateInvoices]
+  );
 
-    if (!formValues) return;
+  const handleRecoverInvoice = useCallback(
+    async (rep: ComputedInvoiceReport) => {
+      const confirm = await Swal.fire({
+        icon: "warning",
+        title: `Recover Stock 1 Posting for ${rep.pub.invoiceNumber}?`,
+        text: "Already-posted references are protected by atomic locks and will be skipped automatically. Only remaining unposted references will be added to Stock 1.",
+        showCancelButton: true,
+        confirmButtonColor: "#059669",
+        confirmButtonText: "Run Safe Recovery"
+      });
+      if (!confirm.isConfirmed) return;
 
-    const editKey = `${rep.pub.id}::${line.reference}`;
-    setEditingRefKey(editKey);
-    try {
-      const res = await editPostedMeshExcelReferenceQuantity({
-        invoiceId: rep.pub.id,
-        reference: line.reference,
-        newQuantity: formValues.newQuantity,
-        reason: formValues.reason,
-        actingUser: currentUser
-      });
-      await loadAllPrivateDocs(true);
-      const deltaStr = res.adjustment.delta > 0 ? `+${res.adjustment.delta.toLocaleString()}` : res.adjustment.delta.toLocaleString();
-      Swal.fire({
-        icon: "success",
-        title: "Invoice & Stock 1 Updated",
-        text: `${line.reference} updated from ${res.adjustment.oldQty.toLocaleString()} to ${res.adjustment.newQty.toLocaleString()} PCS (${deltaStr} PCS). Stock 1: ${res.stock1Before.toLocaleString()} → ${res.stock1After.toLocaleString()} PCS. Marked as "Modified After Scanning".`,
-        confirmButtonColor: "#059669"
-      });
-    } catch (err: any) {
-      Swal.fire({
-        icon: "error",
-        title: "Modification Blocked",
-        text: err?.message || "Could not update invoice quantity."
-      });
-    } finally {
-      setEditingRefKey(null);
-    }
-  };
+      setRecoveringId(rep.pub.id);
+      try {
+        const res = await recoverPartialMeshExcelStockPosting({
+          invoiceId: rep.pub.id,
+          actingUser: currentUser
+        });
+        // Refresh ONLY the recovered invoice's private doc
+        await fetchPrivateInvoices([rep.pub.id], true);
+        Swal.fire({
+          icon: "success",
+          title: "Recovery Completed",
+          text: `Invoice ${res.publicInvoice.invoiceNumber} is now fully posted (+${res.approvedTotalQuantity.toLocaleString()} PCS confirmed in Stock 1).`,
+          confirmButtonColor: "#059669"
+        });
+      } catch (err: any) {
+        Swal.fire({
+          icon: "error",
+          title: "Recovery Failed",
+          text: err?.message || "Could not complete safe recovery."
+        });
+      } finally {
+        setRecoveringId(null);
+      }
+    },
+    [currentUser, fetchPrivateInvoices]
+  );
 
-  const handleRecoverInvoice = async (rep: ComputedInvoiceReport) => {
-    const confirm = await Swal.fire({
-      icon: "warning",
-      title: `Recover Stock 1 Posting for ${rep.pub.invoiceNumber}?`,
-      text: "Already-posted references are protected by atomic locks and will be skipped automatically. Only remaining unposted references will be added to Stock 1.",
-      showCancelButton: true,
-      confirmButtonColor: "#059669",
-      confirmButtonText: "Run Safe Recovery"
-    });
-    if (!confirm.isConfirmed) return;
+  const handleApproveVerifiedInvoice = useCallback(
+    async (rep: ComputedInvoiceReport) => {
+      if (!isManagerOrSupervisor || !rep.isVerified || rep.isStockPosted) return;
+      const safeInv = escapeHtml(rep.pub.invoiceNumber);
+      const confirm = await Swal.fire({
+        icon: "question",
+        title: `Approve & Post Invoice ${safeInv}?`,
+        html: `
+          <div style="text-align:left;font-size:12px;color:#334155;line-height:1.6;font-family:monospace;">
+            <div><strong>Expected Excel Total:</strong> ${rep.excelTotalQty.toLocaleString()} PCS</div>
+            <div><strong>Final Quantity to Post to Stock 1:</strong> <span style="color:#047857;font-weight:700;">+${rep.scannedTotalQty.toLocaleString()} PCS</span></div>
+            ${
+              rep.pub.modifiedAfterScanning
+                ? `<div style="margin-top:6px;padding:6px 8px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;color:#92400e;"><strong>Modified After Scanning</strong> (Original scan: ${rep.originalScannedTotalQty.toLocaleString()} PCS) — only the final corrected quantities will be added to Stock 1.</div>`
+                : ""
+            }
+          </div>
+        `,
+        showCancelButton: true,
+        confirmButtonColor: "#059669",
+        cancelButtonColor: "#64748b",
+        confirmButtonText: "Approve & Post to Stock 1"
+      });
+      if (!confirm.isConfirmed) return;
 
-    setRecoveringId(rep.pub.id);
-    try {
-      const res = await recoverPartialMeshExcelStockPosting({
-        invoiceId: rep.pub.id,
-        actingUser: currentUser
-      });
-      await loadAllPrivateDocs(true);
-      Swal.fire({
-        icon: "success",
-        title: "Recovery Completed",
-        text: `Invoice ${res.publicInvoice.invoiceNumber} is now fully posted (+${res.approvedTotalQuantity.toLocaleString()} PCS confirmed in Stock 1).`,
-        confirmButtonColor: "#059669"
-      });
-    } catch (err: any) {
-      Swal.fire({
-        icon: "error",
-        title: "Recovery Failed",
-        text: err?.message || "Could not complete safe recovery."
-      });
-    } finally {
-      setRecoveringId(null);
-    }
-  };
+      setApprovingId(rep.pub.id);
+      try {
+        const res = await approveAndPostMeshExcelInvoice({
+          invoiceId: rep.pub.id,
+          actingUser: currentUser,
+          comment: "Approved from Verification Reports"
+        });
+        await fetchPrivateInvoices([rep.pub.id], true);
+        Swal.fire({
+          icon: "success",
+          title: "Invoice Approved & Posted",
+          text: `Invoice ${res.publicInvoice.invoiceNumber} approved. Added +${res.approvedTotalQuantity.toLocaleString()} PCS to Stock 1.`,
+          confirmButtonColor: "#059669"
+        });
+      } catch (err: any) {
+        Swal.fire({
+          icon: "error",
+          title: "Approval Blocked",
+          text: err?.message || "Could not approve and post this invoice."
+        });
+      } finally {
+        setApprovingId(null);
+      }
+    },
+    [isManagerOrSupervisor, currentUser, fetchPrivateInvoices]
+  );
+
+  const handleDetailEdit = useCallback(
+    (line: ReportLineRow) => {
+      if (selectedReport) {
+        void handleEditLineQuantity(selectedReport, line);
+      }
+    },
+    [selectedReport, handleEditLineQuantity]
+  );
 
   if (!isManagerOrSupervisor) {
     return (
-      <div className="p-8 bg-white border border-slate-200 rounded-xl text-center space-y-2">
-        <Lock className="w-8 h-8 text-slate-400 mx-auto" />
-        <div className="text-sm font-bold text-slate-800">Manager / Supervisor Access Required</div>
+      <div className="p-8 bg-white border border-slate-200 rounded-lg text-center space-y-2">
+        <Lock className="w-7 h-7 text-slate-400 mx-auto" />
+        <div className="text-sm font-semibold text-slate-800">
+          Manager or Supervisor Access Required
+        </div>
         <p className="text-xs text-slate-500">
           Excel Verification &amp; Stock 1 Audit Reports are restricted to Managers and Supervisors.
         </p>
@@ -853,53 +922,86 @@ export default function MeshVerificationReportWorkspace({
   if (selectedReport) {
     const { pub, priv } = selectedReport;
     const latestAttempt = pub.latestVerification;
+    const detailStatus = getInvoiceStatusDisplay(selectedReport);
     const discrepancyNote =
-      priv?.approvalComment || latestAttempt?.discrepancyNote || latestAttempt?.notes || "";
+      priv?.approvalComment ||
+      latestAttempt?.discrepancyNote ||
+      latestAttempt?.notes ||
+      "";
+    const canEditLines =
+      isManagerOrSupervisor &&
+      !selectedReport.isRejected &&
+      (selectedReport.isStockPosted ||
+        (selectedReport.isVerified && selectedReport.hasVerifiedAttempt));
+    const diffTone = !selectedReport.hasVerifiedAttempt
+      ? "text-slate-400"
+      : selectedReport.difference === 0
+      ? "text-emerald-700"
+      : selectedReport.difference < 0
+      ? "text-rose-700"
+      : "text-amber-700";
 
     return (
-      <div className="space-y-5" id="mesh-verification-detail-report">
+      <div className="space-y-4" id="mesh-verification-detail-report">
         {/* Top Action Bar (Hidden in Print) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
           <button
             type="button"
             onClick={() => setSelectedInvoiceId(null)}
-            className="px-3.5 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 rounded-lg text-xs font-bold font-mono inline-flex items-center gap-2 cursor-pointer transition-colors"
+            className="px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Back to All Reports</span>
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>All Reports</span>
           </button>
 
           <div className="flex flex-wrap items-center gap-2">
+            {selectedReport.isVerified && !selectedReport.isStockPosted && (
+              <button
+                type="button"
+                onClick={() => handleApproveVerifiedInvoice(selectedReport)}
+                disabled={approvingId === pub.id}
+                className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {approvingId === pub.id ? "Approving…" : "Approve & Post to Stock 1"}
+                </span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => loadAllPrivateDocs(true)}
+              onClick={handleRefreshAll}
               disabled={loadingPrivateMap}
-              className="px-3 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingPrivateMap ? "animate-spin" : ""}`} />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingPrivateMap ? "animate-spin" : ""}`}
+              />
               <span>Refresh</span>
             </button>
             <button
               type="button"
               onClick={() => handleDownloadInvoicePdf(selectedReport)}
-              disabled={downloadingPdfId === selectedReport.pub.id}
-              className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+              disabled={downloadingPdfId === pub.id}
+              className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <FileDown className="w-3.5 h-3.5" />
-              <span>{downloadingPdfId === selectedReport.pub.id ? "Generating PDF..." : "Download PDF Report"}</span>
+              <span>
+                {downloadingPdfId === pub.id ? "Generating…" : "PDF"}
+              </span>
             </button>
             <button
               type="button"
               onClick={() => handleExportSingleInvoiceCsv(selectedReport)}
-              className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export CSV</span>
+              <span>CSV</span>
             </button>
             <button
               type="button"
               onClick={() => window.print()}
-              className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
               <span>Print</span>
@@ -908,173 +1010,176 @@ export default function MeshVerificationReportWorkspace({
         </div>
 
         {/* Printable Formal Report Document */}
-        <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
-          {/* Simple White Header with EPP NATUR Logo */}
-          <div className="border-t-4 border-orange-500 p-6 bg-white border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          {/* Clean Header with EPP NATUR Logo */}
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-4">
               <img
                 src={EPP_NATUR_LOGO_PATH}
                 alt="E.P.P. Natur"
-                className="h-12 w-auto object-contain shrink-0 self-start"
+                className="h-9 w-auto object-contain shrink-0 self-start"
               />
-              <div className="sm:border-l sm:border-slate-200 sm:pl-5">
-                <h2 className="text-xl font-black font-mono text-slate-900 tracking-tight">
-                  INVOICE {pub.invoiceNumber}
+              <div className="sm:border-l sm:border-slate-200 sm:pl-4">
+                <h2 className="text-lg font-bold font-mono text-slate-900 tracking-tight">
+                  Invoice {pub.invoiceNumber}
                 </h2>
-                <div className="text-xs text-slate-500 font-mono mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span>Supplier: {pub.supplier || "—"}</span>
-                  <span>&bull;</span>
-                  <span>Date: {pub.invoiceDate || "—"}</span>
-                  <span>&bull;</span>
-                  <span>File: {pub.originalFilename || "—"}</span>
+                <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                  <span>{pub.supplier || "—"}</span>
+                  <span className="text-slate-300">/</span>
+                  <span className="font-mono tabular-nums">{pub.invoiceDate || "—"}</span>
+                  {pub.originalFilename && (
+                    <>
+                      <span className="text-slate-300">/</span>
+                      <span className="truncate max-w-[260px]" title={pub.originalFilename}>
+                        {pub.originalFilename}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
-              <div className="flex flex-wrap items-center justify-end gap-1.5">
-                {selectedReport.isStockPosted ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-mono font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>STOCK 1 POSTED</span>
-                  </span>
-                ) : selectedReport.needsRecovery ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-mono font-bold bg-rose-50 text-rose-700 border border-rose-200">
-                    <AlertTriangle className="w-4 h-4" />
-                    <span>NEEDS SAFE RECOVERY</span>
+            <div className="sm:text-right shrink-0 space-y-1">
+              <div className={`inline-flex items-center gap-1.5 text-xs font-semibold ${detailStatus.tone}`}>
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${detailStatus.dot}`} />
+                <span>{detailStatus.label}</span>
+              </div>
+              {pub.modifiedAfterScanning && (
+                <div className="text-[11px] font-semibold text-amber-700">
+                  Modified After Scanning
+                </div>
+              )}
+              <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                {formatSystemDateTime(new Date().toISOString())}
+              </div>
+            </div>
+          </div>
+
+          {/* Unified 4-Column Metric Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 border-b border-slate-200">
+            <div className="px-5 py-3.5">
+              <div className="text-xs text-slate-500">Expected (Excel)</div>
+              <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                {selectedReport.excelTotalQty.toLocaleString()}{" "}
+                <span className="text-xs font-normal text-slate-400">PCS</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {selectedReport.excelRefCount} reference
+                {selectedReport.excelRefCount === 1 ? "" : "s"}
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5">
+              <div className="text-xs text-slate-500">
+                {pub.modifiedAfterScanning ? "Final Scanned (Corrected)" : "Operator Scanned"}
+              </div>
+              <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                {selectedReport.hasVerifiedAttempt ? (
+                  <>
+                    {selectedReport.scannedTotalQty.toLocaleString()}{" "}
+                    <span className="text-xs font-normal text-slate-400">PCS</span>
+                  </>
+                ) : (
+                  <span className="text-slate-400 font-normal">Pending</span>
+                )}
+              </div>
+              <div className="text-[11px] mt-0.5">
+                {!selectedReport.hasVerifiedAttempt ? (
+                  <span className="text-slate-500">Awaiting operator</span>
+                ) : pub.modifiedAfterScanning &&
+                  selectedReport.originalScannedTotalQty !== selectedReport.scannedTotalQty ? (
+                  <span className="text-amber-700 font-medium font-mono tabular-nums">
+                    Orig scan: {selectedReport.originalScannedTotalQty.toLocaleString()} PCS
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-mono font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                    <Clock className="w-4 h-4" />
-                    <span>PENDING OPERATOR SCAN</span>
-                  </span>
-                )}
-                {pub.modifiedAfterScanning && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                    <Pencil className="w-3 h-3" />
-                    <span>Modified After Scanning</span>
+                  <span className="text-slate-500">
+                    {selectedReport.scannedBoxCount} box scan{selectedReport.scannedBoxCount === 1 ? "" : "s"}
                   </span>
                 )}
               </div>
-              <span className="text-[11px] font-mono text-slate-400">
-                {formatSystemDateTime(new Date().toISOString())}
-              </span>
-            </div>
-          </div>
-
-          {/* Simplified 2-Column Audit Metadata Strip */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-5 bg-slate-50 border-b border-slate-200 text-xs font-mono">
-            <div>
-              <span className="text-[10px] uppercase font-bold text-slate-400 block">Operator Scanned &amp; Validated</span>
-              <span className="font-bold text-slate-900">
-                {pub.approvedBy || latestAttempt?.operatorName || "Awaiting Operator"}
-              </span>
-              <span className="block text-[10px] text-slate-500 mt-0.5">
-                {latestAttempt?.submittedAt
-                  ? formatSystemDateTime(latestAttempt.submittedAt)
-                  : "Not validated yet"}
-              </span>
-            </div>
-            <div>
-              <span className="text-[10px] uppercase font-bold text-slate-400 block">Stock 1 Posting Status</span>
-              <span className={`font-bold ${selectedReport.isStockPosted ? "text-emerald-700" : "text-slate-600"}`}>
-                {selectedReport.isStockPosted
-                  ? `CONFIRMED (+${selectedReport.addedToStock1.toLocaleString()} PCS)`
-                  : "0 PCS POSTED YET"}
-              </span>
-              <span className="block text-[10px] text-slate-500 mt-0.5">
-                {pub.stockPostedAt
-                  ? formatSystemDateTime(pub.stockPostedAt)
-                  : "Stock 2 & Stock 3 untouched"}
-              </span>
-            </div>
-          </div>
-
-          {/* 4-Card Numeric Comparison Summary */}
-          <div className="p-5 grid grid-cols-2 lg:grid-cols-4 gap-4 border-b border-slate-200">
-            <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200">
-              <div className="text-[10px] font-mono font-bold uppercase text-blue-700">
-                1. Manager Excel (Expected)
-              </div>
-              <div className="text-2xl font-black font-mono text-blue-950 mt-1">
-                {selectedReport.excelTotalQty.toLocaleString()} <span className="text-xs font-normal">PCS</span>
-              </div>
-              <div className="text-[11px] font-mono text-blue-700 mt-0.5">
-                {selectedReport.excelRefCount} Mesh reference(s) in Excel
-              </div>
             </div>
 
-            <div className="p-4 rounded-xl bg-indigo-50/70 border border-indigo-200">
-              <div className="text-[10px] font-mono font-bold uppercase text-indigo-700">
-                2. Operator Scanned (Actual)
+            <div className="px-5 py-3.5">
+              <div className="text-xs text-slate-500">Difference</div>
+              <div className={`text-xl font-bold font-mono tabular-nums mt-1 ${diffTone}`}>
+                {selectedReport.hasVerifiedAttempt ? (
+                  <>
+                    {selectedReport.difference > 0 ? "+" : ""}
+                    {selectedReport.difference.toLocaleString()}{" "}
+                    <span className="text-xs font-normal text-slate-400">PCS</span>
+                  </>
+                ) : (
+                  <span className="font-normal">—</span>
+                )}
               </div>
-              <div className="text-2xl font-black font-mono text-indigo-950 mt-1">
-                {selectedReport.scannedTotalQty.toLocaleString()} <span className="text-xs font-normal">PCS</span>
-              </div>
-              <div className="text-[11px] font-mono text-indigo-700 mt-0.5">
-                {selectedReport.scannedBoxCount} physical box scan(s)
-              </div>
-            </div>
-
-            <div
-              className={`p-4 rounded-xl border ${
-                selectedReport.difference === 0 && latestAttempt
-                  ? "bg-emerald-50/70 border-emerald-200"
-                  : selectedReport.difference < 0
-                  ? "bg-rose-50/70 border-rose-200"
-                  : "bg-amber-50/70 border-amber-200"
-              }`}
-            >
-              <div className="text-[10px] font-mono font-bold uppercase text-slate-700">
-                3. Difference (Scan &minus; Excel)
-              </div>
-              <div
-                className={`text-2xl font-black font-mono mt-1 ${
-                  selectedReport.difference === 0 && latestAttempt
-                    ? "text-emerald-800"
-                    : selectedReport.difference < 0
-                    ? "text-rose-700"
-                    : "text-amber-700"
-                }`}
-              >
-                {selectedReport.difference > 0 ? "+" : ""}
-                {selectedReport.difference.toLocaleString()} <span className="text-xs font-normal">PCS</span>
-              </div>
-              <div className="text-[11px] font-mono text-slate-600 mt-0.5">
-                {!latestAttempt
-                  ? "Awaiting operator scan"
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {!selectedReport.hasVerifiedAttempt
+                  ? "Pending scan"
                   : selectedReport.difference === 0
-                  ? "Zero variance"
+                  ? "Exact match"
                   : selectedReport.difference < 0
-                  ? "Shortage vs Excel invoice"
-                  : "Excess vs Excel invoice"}
+                  ? "Shortage vs Excel"
+                  : "Excess vs Excel"}
               </div>
             </div>
 
-            <div className="p-4 rounded-xl bg-emerald-50/80 border border-emerald-300">
-              <div className="text-[10px] font-mono font-bold uppercase text-emerald-800">
-                4. Added to Stock 1
+            <div className="px-5 py-3.5">
+              <div className="text-xs text-slate-500">Stock 1 Posted</div>
+              <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+                +{selectedReport.addedToStock1.toLocaleString()}{" "}
+                <span className="text-xs font-normal text-emerald-600/80">PCS</span>
               </div>
-              <div className="text-2xl font-black font-mono text-emerald-900 mt-1">
-                +{selectedReport.addedToStock1.toLocaleString()} <span className="text-xs font-normal">PCS</span>
-              </div>
-              <div className="text-[11px] font-mono text-emerald-700 mt-0.5">
+              <div className="text-[11px] text-slate-500 mt-0.5">
                 {selectedReport.isStockPosted
-                  ? "Posted from actual scanned qty"
-                  : "No stock added until validated"}
+                  ? "Confirmed in Stock 1"
+                  : "Not posted yet"}
               </div>
+            </div>
+          </div>
+
+          {/* Concise Audit Metadata Bar (Zero Duplicate Metrics) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 px-5 py-2.5 bg-slate-50/70 border-b border-slate-200 text-xs">
+            <div>
+              <span className="text-slate-500">Uploaded by </span>
+              <span className="font-medium text-slate-900">
+                {pub.confirmedBy || "—"}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500">Scanned by </span>
+              <span className="font-medium text-slate-900">
+                {selectedReport.operatorDisplay}
+              </span>
+              {latestAttempt?.submittedAt && (
+                <span className="text-slate-400 font-mono text-[11px] ml-1.5">
+                  {formatSystemDateTime(latestAttempt.submittedAt)}
+                </span>
+              )}
+            </div>
+            <div>
+              <span className="text-slate-500">Approved </span>
+              <span className="font-medium text-slate-900">
+                {selectedReport.isStockPosted
+                  ? pub.approvedBy || "Confirmed"
+                  : "Not yet"}
+              </span>
+              {pub.stockPostedAt && (
+                <span className="text-slate-400 font-mono text-[11px] ml-1.5">
+                  {formatSystemDateTime(pub.stockPostedAt)}
+                </span>
+              )}
             </div>
           </div>
 
           {/* Safe Recovery Banner if interrupted */}
           {selectedReport.needsRecovery && (
-            <div className="mx-5 mt-5 p-4 bg-rose-50 border-2 border-rose-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
-              <div className="text-xs text-rose-900 space-y-1">
-                <div className="font-mono font-bold uppercase text-rose-800 flex items-center gap-1.5">
+            <div className="mx-5 mt-4 p-3.5 bg-rose-50 border border-rose-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+              <div className="text-xs text-rose-900 space-y-0.5">
+                <div className="font-semibold text-rose-800 flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                   <span>Interrupted Stock 1 Posting Detected</span>
                 </div>
-                <p>
+                <p className="text-rose-800/90">
                   {pub.stockPostingError ||
                     priv?.stockPostingError ||
                     "Stock 1 posting did not finish all references. Run Safe Recovery to complete remaining references without double-counting."}
@@ -1084,180 +1189,100 @@ export default function MeshVerificationReportWorkspace({
                 type="button"
                 disabled={recoveringId === pub.id}
                 onClick={() => handleRecoverInvoice(selectedReport)}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+                className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
               >
-                <ShieldCheck className="w-4 h-4" />
-                <span>{recoveringId === pub.id ? "Recovering..." : "Run Safe Recovery"}</span>
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>
+                  {recoveringId === pub.id ? "Recovering…" : "Run Safe Recovery"}
+                </span>
               </button>
             </div>
           )}
 
-          {/* Discrepancy / Operator Explanation Note */}
+          {/* Discrepancy / Operator Note */}
           {discrepancyNote && (
-            <div className="mx-5 mt-5 p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950">
-              <span className="font-mono font-bold uppercase text-[10px] text-amber-800 block mb-0.5">
-                Operator Discrepancy / Verification Note
+            <div className="mx-5 mt-4 px-3.5 py-2.5 bg-amber-50/70 border border-amber-200 rounded-lg text-xs text-amber-950">
+              <span className="font-semibold text-amber-800 mr-1.5">
+                Operator Note:
               </span>
-              <p className="font-medium">{discrepancyNote}</p>
+              <span>{discrepancyNote}</span>
             </div>
           )}
 
           {/* Line-by-Line Reference Comparison Table */}
-          <div className="p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold font-mono uppercase tracking-wider text-slate-800 flex items-center gap-2">
-                <Layers className="w-4 h-4 text-blue-600" />
-                <span>Reference-by-Reference Reconciliation ({selectedReport.lines.length} Lines)</span>
+          <div className="p-5">
+            <div className="flex items-center justify-between mb-2.5">
+              <h3 className="text-xs font-semibold text-slate-700">
+                Reference Reconciliation ({selectedReport.lines.length} line
+                {selectedReport.lines.length === 1 ? "" : "s"})
               </h3>
+              <span className="text-[11px] text-slate-400">
+                Quantities in PCS · Stock 2 &amp; Stock 3 unchanged
+              </span>
             </div>
 
-            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+            <div className="border border-slate-200 rounded-lg overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
-                  <tr className="bg-slate-100 border-b border-slate-200 text-[10px] font-mono font-bold text-slate-600 uppercase">
-                    <th className="p-3">#</th>
-                    <th className="p-3">Mesh Reference</th>
-                    <th className="p-3">Description</th>
-                    <th className="p-3 text-right">Manager Excel</th>
-                    <th className="p-3 text-right">Operator Scanned</th>
-                    <th className="p-3 text-right">Difference</th>
-                    <th className="p-3 text-right">Added to Stock 1</th>
-                    <th className="p-3 text-right">Stock 1 Before &rarr; After</th>
-                    <th className="p-3 text-center">Status</th>
-                    {isManagerOrSupervisor && selectedReport.isStockPosted && (
-                      <th className="p-3 text-right print:hidden">Action</th>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-medium text-slate-500">
+                    <th className="px-3.5 py-2.5 w-10">#</th>
+                    <th className="px-3.5 py-2.5">Reference</th>
+                    <th className="px-3.5 py-2.5">Description</th>
+                    <th className="px-3.5 py-2.5 text-right">Excel</th>
+                    <th className="px-3.5 py-2.5 text-right">Scanned</th>
+                    <th className="px-3.5 py-2.5 text-right">Difference</th>
+                    <th className="px-3.5 py-2.5 text-right">Stock 1 Added</th>
+                    <th className="px-3.5 py-2.5 text-right">Stock 1 Audit</th>
+                    <th className="px-3.5 py-2.5">Status</th>
+                    {canEditLines && (
+                      <th className="px-3.5 py-2.5 text-right print:hidden">Edit</th>
                     )}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 font-mono">
-                  {selectedReport.lines.map((line, idx) => {
-                    const statusBadge =
-                      line.status === "match"
-                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                        : line.status === "insufficient"
-                        ? "bg-amber-50 text-amber-800 border-amber-200"
-                        : line.status === "excess"
-                        ? "bg-purple-50 text-purple-800 border-purple-200"
-                        : line.status === "unexpected"
-                        ? "bg-blue-50 text-blue-800 border-blue-200"
-                        : "bg-rose-50 text-rose-700 border-rose-200";
-                    const statusLabel =
-                      line.status === "match"
-                        ? "EXACT MATCH"
-                        : line.status === "insufficient"
-                        ? "SHORTAGE"
-                        : line.status === "excess"
-                        ? "EXCESS"
-                        : line.status === "unexpected"
-                        ? "UNEXPECTED"
-                        : "NOT SCANNED";
-                    const isEditingThis = editingRefKey === `${pub.id}::${line.reference}`;
-
-                    return (
-                      <tr key={line.reference} className="hover:bg-slate-50/70">
-                        <td className="p-3 text-slate-400">{idx + 1}</td>
-                        <td className="p-3 font-bold text-slate-900">{line.reference}</td>
-                        <td className="p-3 font-sans text-slate-600 max-w-[220px] truncate" title={line.description}>
-                          {line.description || "—"}
-                        </td>
-                        <td className="p-3 text-right font-bold text-blue-800">
-                          {line.excelQty.toLocaleString()} PCS
-                        </td>
-                        <td className="p-3 text-right font-bold text-indigo-800">
-                          {line.scannedQty.toLocaleString()} PCS
-                          {line.modifiedAfterScanning && typeof line.originalScannedQty === "number" ? (
-                            <span className="block text-[10px] font-normal text-amber-700">
-                              Orig scan: {line.originalScannedQty.toLocaleString()} PCS
-                            </span>
-                          ) : line.boxCount > 0 ? (
-                            <span className="block text-[10px] font-normal text-slate-400">
-                              {line.boxCount} box{line.boxCount > 1 ? "es" : ""}
-                            </span>
-                          ) : null}
-                        </td>
-                        <td
-                          className={`p-3 text-right font-bold ${
-                            line.difference === 0
-                              ? "text-emerald-700"
-                              : line.difference < 0
-                              ? "text-rose-700"
-                              : "text-amber-700"
-                          }`}
-                        >
-                          {line.difference > 0 ? "+" : ""}
-                          {line.difference.toLocaleString()} PCS
-                        </td>
-                        <td className="p-3 text-right font-bold text-emerald-700">
-                          {line.addedToStock1 > 0 ? `+${line.addedToStock1.toLocaleString()} PCS` : "0 PCS"}
-                        </td>
-                        <td className="p-3 text-right text-slate-600 whitespace-nowrap">
-                          {line.stock1Before !== null && line.stock1After !== null
-                            ? `${line.stock1Before.toLocaleString()} → ${line.stock1After.toLocaleString()}`
-                            : "—"}
-                        </td>
-                        <td className="p-3 text-center whitespace-nowrap">
-                          <div className="inline-flex flex-col items-center gap-1">
-                            <span
-                              className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold ${statusBadge}`}
-                            >
-                              {statusLabel}
-                            </span>
-                            {line.modifiedAfterScanning && (
-                              <span className="inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold bg-amber-50 text-amber-800 border-amber-300">
-                                Modified After Scanning
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        {isManagerOrSupervisor && selectedReport.isStockPosted && (
-                          <td className="p-3 text-right whitespace-nowrap print:hidden">
-                            <button
-                              type="button"
-                              disabled={isEditingThis}
-                              onClick={() => handleEditLineQuantity(selectedReport, line)}
-                              className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                              title={`Edit ${line.reference} posted quantity and adjust Stock 1`}
-                            >
-                              <Pencil className="w-3 h-3" />
-                              <span>{isEditingThis ? "Saving..." : "Edit"}</span>
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
+                <tbody className="divide-y divide-slate-100">
+                  {selectedReport.lines.map((line, idx) => (
+                    <DetailLineRow
+                      key={line.reference}
+                      index={idx}
+                      line={line}
+                      hasVerifiedAttempt={selectedReport.hasVerifiedAttempt}
+                      canEdit={canEditLines}
+                      isEditing={editingRefKey === `${pub.id}::${line.reference}`}
+                      onEdit={handleDetailEdit}
+                    />
+                  ))}
                 </tbody>
                 <tfoot>
-                  <tr className="bg-slate-900 text-white font-mono font-bold text-xs">
-                    <td colSpan={3} className="p-3 uppercase tracking-wider">
-                      INVOICE TOTAL ({selectedReport.lines.length} REFERENCES)
+                  <tr className="bg-slate-50 border-t-2 border-slate-200 font-mono tabular-nums font-semibold text-xs text-slate-900">
+                    <td colSpan={3} className="px-3.5 py-2.5 font-sans">
+                      Total ({selectedReport.lines.length} references)
                     </td>
-                    <td className="p-3 text-right text-blue-300">
-                      {selectedReport.excelTotalQty.toLocaleString()} PCS
+                    <td className="px-3.5 py-2.5 text-right">
+                      {selectedReport.excelTotalQty.toLocaleString()}
                     </td>
-                    <td className="p-3 text-right text-indigo-300">
-                      {selectedReport.scannedTotalQty.toLocaleString()} PCS
+                    <td className="px-3.5 py-2.5 text-right">
+                      {selectedReport.hasVerifiedAttempt
+                        ? selectedReport.scannedTotalQty.toLocaleString()
+                        : "—"}
+                    </td>
+                    <td className={`px-3.5 py-2.5 text-right ${diffTone}`}>
+                      {selectedReport.hasVerifiedAttempt ? (
+                        <>
+                          {selectedReport.difference > 0 ? "+" : ""}
+                          {selectedReport.difference.toLocaleString()}
+                        </>
+                      ) : (
+                        <span className="font-normal">Pending</span>
+                      )}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right text-emerald-700">
+                      +{selectedReport.addedToStock1.toLocaleString()}
                     </td>
                     <td
-                      className={`p-3 text-right ${
-                        selectedReport.difference === 0
-                          ? "text-emerald-300"
-                          : selectedReport.difference < 0
-                          ? "text-rose-300"
-                          : "text-amber-300"
-                      }`}
+                      colSpan={canEditLines ? 3 : 2}
+                      className="px-3.5 py-2.5 text-right font-sans font-normal text-[11px] text-slate-400"
                     >
-                      {selectedReport.difference > 0 ? "+" : ""}
-                      {selectedReport.difference.toLocaleString()} PCS
-                    </td>
-                    <td className="p-3 text-right text-emerald-300">
-                      +{selectedReport.addedToStock1.toLocaleString()} PCS
-                    </td>
-                    <td
-                      colSpan={isManagerOrSupervisor && selectedReport.isStockPosted ? 3 : 2}
-                      className="p-3 text-right text-[10px] text-slate-300"
-                    >
-                      Stock 2 &amp; Stock 3 Unchanged
+                      All figures in PCS
                     </td>
                   </tr>
                 </tfoot>
@@ -1265,39 +1290,79 @@ export default function MeshVerificationReportWorkspace({
             </div>
           </div>
 
-          {/* Manager Post-Scan Modification History (only visible if Manager edited after scanning) */}
+          {/* Manager Post-Scan Correction History (Structured Audit Table) */}
           {pub.postScanAdjustments && pub.postScanAdjustments.length > 0 && (
             <div className="px-5 pb-5 space-y-2">
-              <div className="text-[11px] font-mono font-bold uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
-                <Pencil className="w-3.5 h-3.5" />
-                <span>Modified After Scanning &mdash; Adjustment History ({pub.postScanAdjustments.length})</span>
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-amber-800">
+                  Modified After Scanning — Correction History ({pub.postScanAdjustments.length})
+                </h3>
+                <span className="text-[11px] text-slate-400">
+                  Original operator scan preserved
+                </span>
               </div>
-              <div className="border border-amber-200 bg-amber-50/40 rounded-xl divide-y divide-amber-200/70 text-xs font-mono">
-                {pub.postScanAdjustments.map((adj) => (
-                  <div key={adj.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
-                    <div className="space-y-0.5">
-                      <div>
-                        <span className="font-bold text-slate-900">{adj.reference}</span>:{" "}
-                        <span>{adj.oldQty.toLocaleString()}</span> &rarr;{" "}
-                        <span className="font-bold text-amber-900">{adj.newQty.toLocaleString()} PCS</span>{" "}
-                        <span className={adj.delta < 0 ? "text-rose-700 font-bold" : "text-emerald-700 font-bold"}>
-                          ({adj.delta > 0 ? `+${adj.delta.toLocaleString()}` : adj.delta.toLocaleString()} PCS on Stock 1)
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-sans text-slate-600">
-                        Reason: {adj.reason}
-                      </div>
-                    </div>
-                    <div className="text-right text-[10px] text-slate-500">
-                      <div className="font-bold text-slate-700">
-                        Stock 1: {adj.stock1Before.toLocaleString()} &rarr; {adj.stock1After.toLocaleString()}
-                      </div>
-                      <div>
-                        {adj.modifiedBy} &bull; {formatSystemDateTime(adj.modifiedAt)}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+              <div className="border border-amber-200 rounded-lg overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-amber-50/70 border-b border-amber-200 text-[11px] font-medium text-amber-900">
+                      <th className="px-3 py-2">Reference</th>
+                      <th className="px-3 py-2 text-right">Orig Scan</th>
+                      <th className="px-3 py-2 text-right">Previous &rarr; Corrected</th>
+                      <th className="px-3 py-2 text-right">Diff</th>
+                      <th className="px-3 py-2 text-right">Stock 1 Impact</th>
+                      <th className="px-3 py-2">Manager &amp; Time</th>
+                      <th className="px-3 py-2">Reason</th>
+                      <th className="px-3 py-2">Movement Ref</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-amber-100 bg-white">
+                    {pub.postScanAdjustments.map((adj) => (
+                      <tr key={adj.id} className="hover:bg-amber-50/30">
+                        <td className="px-3 py-2 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {adj.reference}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {typeof adj.originalScannedQty === "number"
+                            ? adj.originalScannedQty.toLocaleString()
+                            : "—"}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
+                          <span className="text-slate-500">{adj.oldQty.toLocaleString()}</span>
+                          {" \u2192 "}
+                          <span className="font-semibold text-amber-900">
+                            {adj.newQty.toLocaleString()}
+                          </span>
+                        </td>
+                        <td
+                          className={`px-3 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                            adj.delta < 0 ? "text-rose-700" : "text-emerald-700"
+                          }`}
+                        >
+                          {adj.delta > 0 ? `+${adj.delta.toLocaleString()}` : adj.delta.toLocaleString()}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap text-slate-700">
+                          {adj.transactionId === "PENDING_APPROVAL" ? (
+                            <span className="text-slate-500 font-sans">Pending Approval</span>
+                          ) : (
+                            `${adj.stock1Before.toLocaleString()} \u2192 ${adj.stock1After.toLocaleString()}`
+                          )}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="font-medium text-slate-800">{adj.modifiedBy}</div>
+                          <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                            {formatSystemDateTime(adj.modifiedAt)}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-slate-700 max-w-[220px]">
+                          {adj.reason}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                          {adj.transactionId === "PENDING_APPROVAL" ? "—" : adj.transactionId}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -1307,448 +1372,427 @@ export default function MeshVerificationReportWorkspace({
   }
 
   // =========================================================================
-  // MASTER VERIFICATION REPORTS DASHBOARD VIEW
+  // MASTER VERIFICATION REPORTS WORKSPACE VIEW
   // =========================================================================
+  const verifiedDiffColor =
+    kpis.verifiedCount === 0
+      ? "text-slate-400"
+      : kpis.verifiedDiff === 0
+      ? "text-emerald-700"
+      : kpis.verifiedDiff < 0
+      ? "text-rose-700"
+      : "text-amber-700";
+
+  const showInitialSkeleton =
+    loadingPrivateMap &&
+    meshExcelInvoices.length > 0 &&
+    Object.keys(privateMap).length === 0;
+
+  const filterTabs: {
+    id: ReportStatusFilter;
+    label: string;
+    count: number;
+    alert?: boolean;
+  }[] = [
+    { id: "ALL", label: "All", count: tabCounts.all },
+    { id: "PENDING", label: "Pending", count: tabCounts.pending },
+    { id: "VERIFIED", label: "Verified", count: tabCounts.verified },
+    { id: "POSTED", label: "Approved", count: tabCounts.posted },
+    { id: "DISCREPANCY", label: "Discrepancies", count: tabCounts.discrepancy },
+    { id: "REJECTED", label: "Rejected", count: tabCounts.rejected },
+    ...(tabCounts.recovery > 0 || statusFilter === "RECOVERY"
+      ? [
+          {
+            id: "RECOVERY" as ReportStatusFilter,
+            label: "Needs Recovery",
+            count: tabCounts.recovery,
+            alert: tabCounts.recovery > 0
+          }
+        ]
+      : [])
+  ];
+
   return (
-    <div className="space-y-6" id="mesh-verification-report-workspace">
-      {/* 1. Executive KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-blue-700">
-              Manager Excel Expected
-            </span>
-            <FileSpreadsheet className="w-4 h-4 text-blue-600" />
+    <div className="space-y-4" id="mesh-verification-report-workspace">
+      {/* 1. Unified Executive KPI Strip (Single Surface, Zero Card Clutter) */}
+      <div className="bg-white border border-slate-200 rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+        <div className="px-5 py-3.5">
+          <div className="text-xs text-slate-500">Excel Expected</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+            {kpis.totalExcel.toLocaleString()}{" "}
+            <span className="text-xs font-normal text-slate-400">PCS</span>
           </div>
-          <div className="text-2xl font-black font-mono text-slate-900 mt-1.5">
-            {kpis.totalExcel.toLocaleString()} <span className="text-xs font-normal text-slate-400">PCS</span>
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono mt-1">
-            Across {kpis.totalInvoices} Excel invoice{kpis.totalInvoices === 1 ? "" : "s"}
+          <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            {kpis.totalInvoices} invoice{kpis.totalInvoices === 1 ? "" : "s"}
           </div>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-indigo-700">
-              Operator Physical Scans
-            </span>
-            <Package className="w-4 h-4 text-indigo-600" />
+        <div className="px-5 py-3.5">
+          <div className="text-xs text-slate-500">Operator Scanned</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+            {kpis.totalScanned.toLocaleString()}{" "}
+            <span className="text-xs font-normal text-slate-400">PCS</span>
           </div>
-          <div className="text-2xl font-black font-mono text-indigo-900 mt-1.5">
-            {kpis.totalScanned.toLocaleString()} <span className="text-xs font-normal text-slate-400">PCS</span>
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono mt-1">
-            {kpis.postedCount} posted &bull; {kpis.pendingCount} pending
+          <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            {kpis.postedCount} posted · {kpis.pendingCount} pending
           </div>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-600">
-              Net Difference (Scan &minus; Excel)
-            </span>
-            <AlertTriangle
-              className={`w-4 h-4 ${
-                kpis.netDiff === 0 ? "text-emerald-600" : kpis.netDiff < 0 ? "text-rose-600" : "text-amber-600"
-              }`}
-            />
-          </div>
+        <div className="px-5 py-3.5">
+          <div className="text-xs text-slate-500">Verified Difference</div>
           <div
-            className={`text-2xl font-black font-mono mt-1.5 ${
-              kpis.netDiff === 0
-                ? "text-emerald-700"
-                : kpis.netDiff < 0
-                ? "text-rose-700"
-                : "text-amber-700"
-            }`}
+            className={`text-2xl font-bold font-mono tabular-nums mt-1 ${verifiedDiffColor}`}
           >
-            {kpis.netDiff > 0 ? "+" : ""}
-            {kpis.netDiff.toLocaleString()} <span className="text-xs font-normal text-slate-400">PCS</span>
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono mt-1">
-            {kpis.discrepancyCount} invoice{kpis.discrepancyCount === 1 ? "" : "s"} with variance
-          </div>
-        </div>
-
-        <div className="bg-white border border-emerald-200 rounded-xl p-4 shadow-2xs bg-emerald-50/30">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-emerald-700">
-              Total Added to Stock 1
-            </span>
-            <ShieldCheck className="w-4 h-4 text-emerald-600" />
-          </div>
-          <div className="text-2xl font-black font-mono text-emerald-800 mt-1.5">
-            +{kpis.totalAddedS1.toLocaleString()} <span className="text-xs font-normal text-emerald-600">PCS</span>
-          </div>
-          <div className="text-[11px] text-emerald-700 font-mono mt-1">
-            Strictly actual scanned qty posted
-          </div>
-        </div>
-      </div>
-
-      {/* 2. Search, Filter & Export Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-3 print:hidden">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search invoice #, supplier, reference, manager, operator..."
-              className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 focus:bg-white font-medium"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-mono">
-              <span className="text-[10px] font-bold text-slate-400 uppercase">From</span>
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className="px-2 py-1.5 border border-slate-200 rounded-lg text-xs text-slate-700 bg-white"
-              />
-              <span className="text-[10px] font-bold text-slate-400 uppercase">To</span>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className="px-2 py-1.5 border border-slate-200 rounded-lg text-xs text-slate-700 bg-white"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => loadAllPrivateDocs(true)}
-              disabled={loadingPrivateMap}
-              className="px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingPrivateMap ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleExportMasterCsv}
-              className="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer shadow-2xs"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Export Excel CSV</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer shadow-2xs"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Print Report</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Status Filter Tabs */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-xs font-mono">
-          {(
-            [
-              { id: "ALL", label: `All (${allReports.length})` },
-              {
-                id: "POSTED",
-                label: `Stock 1 Posted (${allReports.filter((r) => r.isStockPosted).length})`
-              },
-              {
-                id: "EXACT_MATCH",
-                label: `Exact Match (${allReports.filter((r) => r.isExactMatch).length})`
-              },
-              {
-                id: "DISCREPANCY",
-                label: `Discrepancies (${allReports.filter((r) => r.hasDiscrepancy).length})`
-              },
-              {
-                id: "PENDING",
-                label: `Pending Operator (${
-                  allReports.filter((r) => !r.isStockPosted && !r.needsRecovery && r.pub.status !== "rejected").length
-                })`
-              },
-              {
-                id: "RECOVERY",
-                label: `Needs Recovery (${allReports.filter((r) => r.needsRecovery).length})`
-              }
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setStatusFilter(tab.id)}
-              className={`px-3 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
-                statusFilter === tab.id
-                  ? "bg-slate-900 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-
-          {(searchQuery || statusFilter !== "ALL" || dateFrom || dateTo) && (
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery("");
-                setStatusFilter("ALL");
-                setDateFrom("");
-                setDateTo("");
-              }}
-              className="ml-auto text-blue-600 hover:underline text-xs font-semibold cursor-pointer"
-            >
-              Reset Filters
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 3. Master Invoices Verification Report Table */}
-      <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
-        <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <FileBarChart2 className="w-4 h-4 text-blue-600" />
-            <h2 className="text-xs sm:text-sm font-bold text-slate-900 font-mono uppercase tracking-wider">
-              EXCEL INVOICE VS OPERATOR SCAN &amp; STOCK 1 AUDIT REPORT
-            </h2>
-          </div>
-          <span className="text-xs font-mono text-slate-500">
-            {loadingPrivateMap ? "Syncing invoice lines..." : `${filteredReports.length} invoice(s)`}
-          </span>
-        </div>
-
-        {filteredReports.length === 0 ? (
-          <div className="p-12 text-center space-y-3">
-            <FileBarChart2 className="w-10 h-10 text-slate-300 mx-auto" />
-            <div className="text-sm font-bold text-slate-700">No verification reports found</div>
-            {onNavigateToInvoices && (
-              <button
-                type="button"
-                onClick={onNavigateToInvoices}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold font-mono cursor-pointer"
-              >
-                Go to Invoices
-              </button>
+            {kpis.verifiedCount > 0 ? (
+              <>
+                {kpis.verifiedDiff > 0 ? "+" : ""}
+                {kpis.verifiedDiff.toLocaleString()}{" "}
+                <span className="text-xs font-normal text-slate-400">PCS</span>
+              </>
+            ) : (
+              <span className="font-normal">—</span>
             )}
           </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-100/80 border-b border-slate-200 text-[10px] font-mono font-bold text-slate-600 uppercase">
-                  <th className="p-3.5">Invoice &amp; Date</th>
-                  <th className="p-3.5">Supplier</th>
-                  <th className="p-3.5">Manager / Operator</th>
-                  <th className="p-3.5 text-right">Manager Excel</th>
-                  <th className="p-3.5 text-right">Operator Scanned</th>
-                  <th className="p-3.5 text-right">Difference</th>
-                  <th className="p-3.5 text-right">Added to Stock 1</th>
-                  <th className="p-3.5 text-center">Status</th>
-                  <th className="p-3.5 text-right print:hidden">Report</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-mono">
-                {filteredReports.map((rep) => {
-                  const operatorName =
-                    rep.pub.approvedBy || rep.pub.latestVerification?.operatorName || "Pending";
-                  return (
-                    <tr
-                      key={rep.pub.id}
-                      className="hover:bg-slate-50/90 transition-colors"
-                    >
-                      <td className="p-3.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedInvoiceId(rep.pub.id)}
-                          className="text-left group cursor-pointer"
-                        >
-                          <div className="font-bold text-blue-700 group-hover:underline">
-                            {rep.pub.invoiceNumber}
-                          </div>
-                          <div className="text-[10px] text-slate-500 flex items-center gap-1 mt-0.5">
-                            <Calendar className="w-3 h-3" />
-                            <span>{rep.pub.invoiceDate || "—"}</span>
-                          </div>
-                        </button>
-                      </td>
+          <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            {kpis.discrepancyCount} with variance
+            {kpis.pendingExcel > 0
+              ? ` · ${kpis.pendingExcel.toLocaleString()} PCS pending`
+              : ""}
+          </div>
+        </div>
 
-                      <td className="p-3.5 font-sans">
-                        <div className="font-semibold text-slate-800 max-w-[180px] truncate" title={rep.pub.supplier}>
-                          {rep.pub.supplier || "—"}
-                        </div>
-                        <div className="text-[10px] font-mono text-slate-400">
-                          {rep.excelRefCount} Mesh ref{rep.excelRefCount === 1 ? "" : "s"}
-                        </div>
-                      </td>
+        <div className="px-5 py-3.5">
+          <div className="text-xs text-slate-500">Added to Stock 1</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+            +{kpis.totalAddedS1.toLocaleString()}{" "}
+            <span className="text-xs font-normal text-emerald-600/80">PCS</span>
+          </div>
+          <div className="text-[11px] text-slate-500 mt-0.5">
+            Actual scanned qty posted
+          </div>
+        </div>
+      </div>
 
-                      <td className="p-3.5 font-sans text-xs">
-                        <div className="flex items-center gap-1 text-slate-700">
-                          <span className="text-[10px] font-mono text-slate-400 uppercase">MGR:</span>
-                          <span className="font-semibold">{rep.pub.confirmedBy || "—"}</span>
-                        </div>
-                        <div className="flex items-center gap-1 text-slate-600 mt-0.5">
-                          <span className="text-[10px] font-mono text-slate-400 uppercase">OPR:</span>
-                          <span className={operatorName === "Pending" ? "text-amber-600 italic" : "font-semibold"}>
-                            {operatorName}
-                          </span>
-                        </div>
-                      </td>
+      {/* Sync Error Notice (Explicit Retry, Never Silent Failure) */}
+      {syncError && (
+        <div className="px-4 py-2.5 bg-rose-50 border border-rose-200 rounded-lg flex items-center justify-between gap-3 text-xs text-rose-800 print:hidden">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRefreshAll}
+            className="px-2.5 py-1 bg-white border border-rose-300 hover:bg-rose-100 text-rose-800 rounded-md font-medium cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
-                      <td className="p-3.5 text-right font-bold text-blue-800 whitespace-nowrap">
-                        {rep.excelTotalQty.toLocaleString()} PCS
-                      </td>
+      {/* 2. Unified Controls + Audit Table Surface */}
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        {/* Compact Search, Date & Actions Toolbar */}
+        <div className="px-4 py-3 border-b border-slate-200 space-y-3 print:hidden">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search invoice, supplier, reference, operator..."
+                aria-label="Search verification reports"
+                className="w-full pl-8 pr-8 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:bg-white transition-colors"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
 
-                      <td className="p-3.5 text-right font-bold text-indigo-800 whitespace-nowrap">
-                        {rep.pub.latestVerification ? (
-                          <>
-                            {rep.scannedTotalQty.toLocaleString()} PCS
-                            <span className="block text-[10px] font-normal text-slate-400">
-                              {rep.scannedBoxCount} box{rep.scannedBoxCount === 1 ? "" : "es"}
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-slate-400 font-normal">—</span>
-                        )}
-                      </td>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+                <input
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  aria-label="From date"
+                  title="From invoice date"
+                  className="px-2 py-1.5 border border-slate-200 rounded-md text-xs font-mono text-slate-700 bg-white focus:outline-none focus:border-blue-600"
+                />
+                <span className="text-slate-400">&ndash;</span>
+                <input
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  aria-label="To date"
+                  title="To invoice date"
+                  className="px-2 py-1.5 border border-slate-200 rounded-md text-xs font-mono text-slate-700 bg-white focus:outline-none focus:border-blue-600"
+                />
+              </div>
 
-                      <td className="p-3.5 text-right font-bold whitespace-nowrap">
-                        {rep.pub.latestVerification ? (
-                          <span
-                            className={
-                              rep.difference === 0
-                                ? "text-emerald-700"
-                                : rep.difference < 0
-                                ? "text-rose-700"
-                                : "text-amber-700"
-                            }
-                          >
-                            {rep.difference > 0 ? "+" : ""}
-                            {rep.difference.toLocaleString()} PCS
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-normal">Pending</span>
-                        )}
-                      </td>
+              <div className="h-4 w-px bg-slate-200 hidden sm:block" />
 
-                      <td className="p-3.5 text-right font-bold whitespace-nowrap">
-                        {rep.isStockPosted || rep.addedToStock1 > 0 ? (
-                          <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
-                            +{rep.addedToStock1.toLocaleString()} PCS
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-normal">0 PCS</span>
-                        )}
-                      </td>
+              <button
+                type="button"
+                onClick={handleRefreshAll}
+                disabled={loadingPrivateMap}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingPrivateMap ? "animate-spin" : ""}`}
+                />
+                <span>Refresh</span>
+              </button>
 
-                      <td className="p-3.5 text-center whitespace-nowrap">
-                        <div className="inline-flex flex-col items-center gap-1">
-                          {rep.isStockPosted ? (
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold ${
-                                rep.isExactMatch
-                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                                  : "bg-amber-50 text-amber-800 border-amber-200"
-                              }`}
-                            >
-                              <CheckCircle2 className="w-3 h-3" />
-                              <span>{rep.isExactMatch ? "POSTED · MATCH" : "POSTED · DIFF"}</span>
-                            </span>
-                          ) : rep.needsRecovery ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold bg-rose-50 text-rose-700 border-rose-300">
-                              <AlertTriangle className="w-3 h-3" />
-                              <span>NEEDS RECOVERY</span>
-                            </span>
-                          ) : rep.pub.status === "rejected" ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold bg-slate-100 text-slate-600 border-slate-200">
-                              <XCircle className="w-3 h-3" />
-                              <span>REJECTED</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold bg-sky-50 text-sky-700 border-sky-200">
-                              <Clock className="w-3 h-3" />
-                              <span>
-                                {rep.pub.status === "operator_scanning"
-                                  ? "SCANNING"
-                                  : rep.pub.status === "recount_requested"
-                                  ? "RECOUNT"
-                                  : "PENDING"}
-                              </span>
-                            </span>
-                          )}
-                          {rep.pub.modifiedAfterScanning && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9px] font-bold bg-amber-100 text-amber-900 border-amber-300">
-                              <Pencil className="w-2.5 h-2.5" />
-                              <span>Modified After Scanning</span>
-                            </span>
-                          )}
-                        </div>
-                      </td>
+              <button
+                type="button"
+                onClick={handleExportMasterCsv}
+                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
 
-                      <td className="p-3.5 text-right whitespace-nowrap print:hidden">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedInvoiceId(rep.pub.id)}
-                            className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>Open Report</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadInvoicePdf(rep)}
-                            disabled={downloadingPdfId === rep.pub.id}
-                            className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 hover:border-rose-600 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                            title={`Download organized PDF report for ${rep.pub.invoiceNumber}`}
-                          >
-                            <FileDown className="w-3.5 h-3.5" />
-                            <span>{downloadingPdfId === rep.pub.id ? "..." : "PDF"}</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-              <tfoot>
-                <tr className="bg-slate-900 text-white font-mono font-bold text-xs">
-                  <td colSpan={3} className="p-3.5 uppercase tracking-wider">
-                    TOTAL ({filteredReports.length} INVOICES)
-                  </td>
-                  <td className="p-3.5 text-right text-blue-300">
-                    {kpis.totalExcel.toLocaleString()} PCS
-                  </td>
-                  <td className="p-3.5 text-right text-indigo-300">
-                    {kpis.totalScanned.toLocaleString()} PCS
-                  </td>
-                  <td
-                    className={`p-3.5 text-right ${
-                      kpis.netDiff === 0
-                        ? "text-emerald-300"
-                        : kpis.netDiff < 0
-                        ? "text-rose-300"
-                        : "text-amber-300"
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Clean Segmented Status Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div
+              role="tablist"
+              aria-label="Filter invoices by status"
+              className="inline-flex flex-wrap items-center gap-1 bg-slate-100/80 p-0.5 rounded-lg"
+            >
+              {filterTabs.map((tab) => {
+                const isActive = statusFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => setStatusFilter(tab.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : tab.alert
+                        ? "text-rose-700 hover:text-rose-800"
+                        : "text-slate-600 hover:text-slate-900"
                     }`}
                   >
-                    {kpis.netDiff > 0 ? "+" : ""}
-                    {kpis.netDiff.toLocaleString()} PCS
-                  </td>
-                  <td className="p-3.5 text-right text-emerald-300">
-                    +{kpis.totalAddedS1.toLocaleString()} PCS
-                  </td>
-                  <td colSpan={2} className="p-3.5 text-right text-[10px] text-slate-400">
-                    Authoritative Stock 1 Reconciliation
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
+                    <span>{tab.label}</span>
+                    <span
+                      className={`ml-1.5 font-mono tabular-nums text-[11px] ${
+                        isActive
+                          ? "text-slate-500"
+                          : tab.alert
+                          ? "text-rose-600 font-semibold"
+                          : "text-slate-400"
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-3 text-xs text-slate-500">
+              {loadingPrivateMap && (
+                <span className="text-slate-400">Syncing…</span>
+              )}
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="text-blue-600 hover:text-blue-700 hover:underline font-medium cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              )}
+            </div>
           </div>
+        </div>
+
+        {/* Table Content */}
+        {showInitialSkeleton ? (
+          <div className="divide-y divide-slate-100 p-4 space-y-3" aria-busy="true">
+            {Array.from({ length: Math.min(5, meshExcelInvoices.length) }).map((_, i) => (
+              <div key={i} className="flex items-center justify-between gap-4 pt-2 animate-pulse">
+                <div className="h-4 w-32 bg-slate-200 rounded" />
+                <div className="h-4 w-40 bg-slate-100 rounded" />
+                <div className="h-4 w-24 bg-slate-100 rounded" />
+                <div className="h-4 w-16 bg-slate-200 rounded" />
+                <div className="h-4 w-20 bg-slate-100 rounded" />
+              </div>
+            ))}
+          </div>
+        ) : filteredReports.length === 0 ? (
+          <div className="px-6 py-12 text-center space-y-2.5">
+            <div className="text-sm font-semibold text-slate-700">
+              No verification reports match your filters
+            </div>
+            <p className="text-xs text-slate-500">
+              {hasActiveFilters
+                ? "Try clearing the search query, date range, or status filter."
+                : "Upload a Mesh Excel invoice in Invoices to start verification."}
+            </p>
+            <div className="pt-1 flex items-center justify-center gap-2">
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-3.5 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-md text-xs font-medium cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              )}
+              {onNavigateToInvoices && !hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={onNavigateToInvoices}
+                  className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-xs font-medium cursor-pointer"
+                >
+                  Go to Invoices
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-medium text-slate-500">
+                    <th className="px-4 py-2.5">Invoice</th>
+                    <th className="px-4 py-2.5">Supplier</th>
+                    <th className="px-4 py-2.5">Operator</th>
+                    <th className="px-4 py-2.5 text-right">Expected</th>
+                    <th className="px-4 py-2.5 text-right">Scanned</th>
+                    <th className="px-4 py-2.5 text-right">Difference</th>
+                    <th className="px-4 py-2.5 text-right">Stock 1</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right print:hidden">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {paginated.items.map((rep) => (
+                    <InvoiceReportRow
+                      key={rep.pub.id}
+                      rep={rep}
+                      isDownloadingPdf={downloadingPdfId === rep.pub.id}
+                      onOpenReport={handleOpenReport}
+                      onDownloadPdf={handleDownloadInvoicePdf}
+                    />
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-slate-50 border-t-2 border-slate-200 font-mono tabular-nums font-semibold text-xs text-slate-900">
+                    <td colSpan={3} className="px-4 py-3 font-sans">
+                      Total ({filteredReports.length} invoice
+                      {filteredReports.length === 1 ? "" : "s"})
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {kpis.totalExcel.toLocaleString()}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {kpis.totalScanned.toLocaleString()}
+                    </td>
+                    <td className={`px-4 py-3 text-right ${verifiedDiffColor}`}>
+                      {kpis.verifiedCount > 0 ? (
+                        <>
+                          {kpis.verifiedDiff > 0 ? "+" : ""}
+                          {kpis.verifiedDiff.toLocaleString()}
+                        </>
+                      ) : (
+                        <span className="font-normal">Pending</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right text-emerald-700">
+                      +{kpis.totalAddedS1.toLocaleString()}
+                    </td>
+                    <td
+                      colSpan={2}
+                      className="px-4 py-3 text-right font-sans font-normal text-[11px] text-slate-400"
+                    >
+                      {kpis.pendingExcel > 0
+                        ? `${kpis.pendingExcel.toLocaleString()} PCS awaiting scan`
+                        : "All figures in PCS"}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            {/* Responsive Pagination Controls (Automatically visible for large datasets) */}
+            {filteredReports.length > DEFAULT_PAGE_SIZE && (
+              <div className="px-4 py-2.5 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 print:hidden">
+                <div className="font-mono tabular-nums text-[11px] text-slate-500">
+                  Showing {paginated.startIndex + 1}&ndash;{paginated.endIndex} of{" "}
+                  {paginated.totalItems}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+                    <span>Rows</span>
+                    <select
+                      value={pageSize}
+                      onChange={(e) => setPageSize(Number(e.target.value))}
+                      className="px-1.5 py-1 border border-slate-200 rounded bg-white text-slate-700 font-mono text-xs focus:outline-none focus:border-blue-600"
+                    >
+                      {PAGE_SIZE_OPTIONS.map((size) => (
+                        <option key={size} value={size}>
+                          {size}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={paginated.page <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      aria-label="Previous page"
+                      className="p-1 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-2 font-mono tabular-nums text-[11px] text-slate-700">
+                      {paginated.page} / {paginated.totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={paginated.page >= paginated.totalPages}
+                      onClick={() =>
+                        setPage((p) => Math.min(paginated.totalPages, p + 1))
+                      }
+                      aria-label="Next page"
+                      className="p-1 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

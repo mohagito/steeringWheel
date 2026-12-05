@@ -7,6 +7,15 @@ export interface StockReportExportOptions {
   includeTotal?: boolean;
 }
 
+export function escapeHtml(value: string): string {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 /**
  * Returns formatted date strings according to Africa/Casablanca:
  * - filenameDate: "DD-MM-YY" (e.g. "29-09-26")
@@ -93,8 +102,8 @@ export function exportStockAuditExcel(
 
       return `
         <tr>
-          <td style="border: ${cellBorder}; padding: 6px 10px; font-weight: bold; font-family: Calibri, Arial, sans-serif; text-align: left; color: #000000;">${ref.code || ""}</td>
-          <td style="border: ${cellBorder}; padding: 6px 10px; font-family: Calibri, Arial, sans-serif; text-align: left; color: #000000;">${(ref.description || "").toUpperCase()}</td>
+          <td style="border: ${cellBorder}; padding: 6px 10px; font-weight: bold; font-family: Calibri, Arial, sans-serif; text-align: left; color: #000000;">${escapeHtml(ref.code || "")}</td>
+          <td style="border: ${cellBorder}; padding: 6px 10px; font-family: Calibri, Arial, sans-serif; text-align: left; color: #000000;">${escapeHtml((ref.description || "").toUpperCase())}</td>
           <td style="border: ${cellBorder}; padding: 6px 10px; font-family: Calibri, Arial, sans-serif; text-align: right; color: #000000;">${unitPriceDisplay}</td>
           <td style="border: ${cellBorder}; padding: 6px 10px; font-family: Calibri, Arial, sans-serif; text-align: right; color: #000000; mso-number-format: '\\#,\\#\\#0';">${s1.toLocaleString()}</td>
           <td style="border: ${cellBorder}; padding: 6px 10px; font-family: Calibri, Arial, sans-serif; text-align: right; color: #000000; mso-number-format: '\\#,\\#\\#0';">${s2.toLocaleString()}</td>

@@ -140,9 +140,9 @@ export function calculateScrapValuation(
   const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
   const weekAgoStr = getMoroccoDateString(weekAgo.toISOString());
 
-  // Filter out deleted records and apply date period
+  // Filter out deleted and reversed records and apply date period
   const activeScraps = scraps.filter((s) => {
-    if (s.status === "deleted") return false;
+    if (s.status === "deleted" || s.status === "reversed") return false;
 
     if (periodFilter === "all") return true;
 

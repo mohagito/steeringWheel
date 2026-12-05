@@ -775,7 +775,7 @@ export default function ProductionWorkspace({
                           </div>
                         </div>
 
-                        {/* Stock 2 Subtype selection (Normal vs Disassembly) */}
+                        {/* Stock 2 Subtype selection (Normal S2 vs Unwrapped S2) */}
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                           <div className="flex items-center gap-1.5">
                             <span className="text-[10px] font-bold text-slate-500 uppercase font-mono">Deduct from:</span>
@@ -789,7 +789,7 @@ export default function ProductionWorkspace({
                                     : "text-slate-600 hover:text-slate-900"
                                 }`}
                               >
-                                NORMAL STOCK 2
+                                NORMAL S2
                               </button>
                               <button
                                 type="button"
@@ -800,7 +800,7 @@ export default function ProductionWorkspace({
                                     : "text-purple-700 hover:text-purple-900"
                                 }`}
                               >
-                                DISASSEMBLY STOCK 2
+                                UNWRAPPED S2
                               </button>
                             </div>
                           </div>
@@ -811,10 +811,10 @@ export default function ProductionWorkspace({
                             <span className="text-slate-500 font-sans truncate max-w-[200px]">{selectedRefObj.description}</span>
                             <div className="flex flex-wrap gap-2">
                               <span className="text-slate-600">
-                                S2 Normal: <strong className="text-amber-700 font-bold">{Math.max(0, selectedRefObj.stock2Normal !== undefined ? selectedRefObj.stock2Normal : (selectedRefObj.stock2 || 0) - (selectedRefObj.stock2Disassembly || 0)).toLocaleString()}</strong>
+                                Normal S2: <strong className="text-amber-700 font-bold">{Math.max(0, selectedRefObj.stock2Normal !== undefined ? selectedRefObj.stock2Normal : (selectedRefObj.stock2 || 0) - (selectedRefObj.stock2Disassembly || 0)).toLocaleString()}</strong>
                               </span>
                               <span className="text-purple-700">
-                                S2 Disassembly: <strong className="text-purple-700 font-bold">{(selectedRefObj.stock2Disassembly || 0).toLocaleString()}</strong>
+                                Unwrapped S2: <strong className="text-purple-700 font-bold">{(selectedRefObj.stock2Disassembly || 0).toLocaleString()}</strong>
                               </span>
                               <span className="text-slate-600">
                                 S3: <strong className="text-emerald-600 font-bold">{(selectedRefObj.stock3 || 0).toLocaleString()}</strong>

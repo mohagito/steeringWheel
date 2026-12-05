@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useDeferredValue } from "react";
 import { Box, Adjustment, Reference, InventoryTransaction, User, ScrapEntry } from "../types";
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, 
@@ -72,6 +72,7 @@ export default function DashboardOverview({
   onTriggerScan 
 }: DashboardOverviewProps) {
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [materialFilter, setMaterialFilter] = useState<"All" | "Mesh" | "Soft">("All");
   const [stockStatusFilter, setStockStatusFilter] = useState<"All" | "Low Stock" | "Normal">("All");
   const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
@@ -303,7 +304,7 @@ export default function DashboardOverview({
 
   // Filter and search references for the main list
   const filteredReferences = useMemo(() => {
-    const q = (searchQuery || "").toLowerCase().trim();
+    const q = (deferredSearchQuery || "").toLowerCase().trim();
     return references.filter(ref => {
       const matchesSearch = !q ? true : (
         (ref.code || "").toLowerCase().includes(q) || 
@@ -319,7 +320,7 @@ export default function DashboardOverview({
 
       return matchesSearch && matchesMaterial && matchesStockStatus;
     });
-  }, [references, searchQuery, materialFilter, stockStatusFilter]);
+  }, [references, deferredSearchQuery, materialFilter, stockStatusFilter]);
 
   // Chart 1: Stock distribution across 3 stages
   const chartData = useMemo(() => {
@@ -499,12 +500,14 @@ export default function DashboardOverview({
       const operatorName = currentUser?.fullName || "Operator";
       let successMsg = "";
 
+      const s2DisplayLabel = modalStock2Subtype === "disassembly" ? "Unwrapped S2" : "Normal S2";
+
       if (activeModal === "mallas") {
         await executeProtectedStockOperation({
           operationType: "TRANSFER_S1_S2",
           referenceCode: modalRef,
           operatorName,
-          reason: `Sent to Gluing/Processing (${modalStock2Subtype.toUpperCase()}): ${modalNote || "Mallas Pegadas"}`,
+          reason: `Sent to Gluing/Processing (${s2DisplayLabel}): ${modalNote || "Mallas Pegadas"}`,
           execute: async (refData, transaction) => {
             const s1 = refData.stock1 || 0;
             if (qty > s1) {
@@ -524,13 +527,14 @@ export default function DashboardOverview({
               id: transId,
               reference: modalRef,
               movementType: "TRANSFER S1->S2",
-              stock: `Stock 1 -> Stock 2 (${modalStock2Subtype.toUpperCase()})`,
+              stock: `Stock 1 -> ${s2DisplayLabel}`,
+              stock2Subtype: modalStock2Subtype,
               quantity: qty,
               expectedQty: qty,
               actualQty: qty,
               operatorName,
               timestamp: now,
-              notes: `Mallas Pegadas / Gluing Transfer (${modalStock2Subtype.toUpperCase()} Stock 2): ${modalNote || "Sent to Gluing/Processing"}`
+              notes: `Mallas Pegadas / Gluing Transfer (${s2DisplayLabel}): ${modalNote || "Sent to Gluing/Processing"}`
             });
 
             return {
@@ -546,25 +550,25 @@ export default function DashboardOverview({
             };
           }
         });
-        successMsg = `Successfully transferred ${qty} pcs to Stock 2 (${modalStock2Subtype.toUpperCase()}).`;
+        successMsg = `Successfully transferred ${qty} pcs to ${s2DisplayLabel}.`;
       } else if (activeModal === "production") {
         const shift = modalShiftOrLine.trim() || "Shift A";
         await executeProtectedStockOperation({
           operationType: "PRODUCTION_OUT",
           referenceCode: modalRef,
           operatorName,
-          reason: `Montaje Steering Wheel Assembly (${shift}) from ${modalStock2Subtype.toUpperCase()} Stock 2: ${modalNote || "Daily Production"}`,
+          reason: `Montaje Steering Wheel Assembly (${shift}) from ${s2DisplayLabel}: ${modalNote || "Daily Production"}`,
           execute: async (refData, transaction) => {
             const curDis = refData.stock2Disassembly || 0;
             const curNorm = refData.stock2Normal !== undefined ? refData.stock2Normal : Math.max(0, (refData.stock2 || 0) - curDis);
 
             if (modalStock2Subtype === "disassembly") {
               if (qty > curDis) {
-                throw new Error(`Insufficient Disassembly Stock 2! Available: ${curDis} pcs, requested: ${qty} pcs.`);
+                throw new Error(`Insufficient Unwrapped S2! Available: ${curDis} pcs, requested: ${qty} pcs.`);
               }
             } else {
               if (qty > curNorm) {
-                throw new Error(`Insufficient Normal Stock 2! Available: ${curNorm} pcs, requested: ${qty} pcs.`);
+                throw new Error(`Insufficient Normal S2! Available: ${curNorm} pcs, requested: ${qty} pcs.`);
               }
             }
 
@@ -580,13 +584,14 @@ export default function DashboardOverview({
               id: transId,
               reference: modalRef,
               movementType: "STOCK 2 OUT / STOCK 3 IN",
-              stock: `Stock 2 (${modalStock2Subtype.toUpperCase()}) -> Stock 3`,
+              stock: `${s2DisplayLabel} -> Stock 3`,
+              stock2Subtype: modalStock2Subtype,
               quantity: qty,
               expectedQty: qty,
               actualQty: qty,
               operatorName,
               timestamp: now,
-              notes: `Production Output (${shift}) from ${modalStock2Subtype.toUpperCase()} Stock 2: ${modalNote || "None"}`
+              notes: `Production Output (${shift}) from ${s2DisplayLabel}: ${modalNote || "None"}`
             });
 
             return {
@@ -602,25 +607,25 @@ export default function DashboardOverview({
             };
           }
         });
-        successMsg = `Successfully assembled ${qty} Steering Wheels from ${modalStock2Subtype.toUpperCase()} Stock 2 into Stock 3 (${shift}).`;
+        successMsg = `Successfully assembled ${qty} Steering Wheels from ${s2DisplayLabel} into Stock 3 (${shift}).`;
       } else if (activeModal === "precosido") {
         const invNum = modalInvoiceNumber.trim().toUpperCase() || "PRECOSIDO";
         await executeProtectedStockOperation({
           operationType: "DELIVERY_OUT",
           referenceCode: modalRef,
           operatorName,
-          reason: `Precosido Invoice Dispatch: ${invNum} from ${modalStock2Subtype.toUpperCase()} Stock 2${modalNote ? ` - ${modalNote}` : ""}`,
+          reason: `Precosido Invoice Dispatch: ${invNum} from ${s2DisplayLabel}${modalNote ? ` - ${modalNote}` : ""}`,
           execute: async (refData, transaction) => {
             const curDis = refData.stock2Disassembly || 0;
             const curNorm = refData.stock2Normal !== undefined ? refData.stock2Normal : Math.max(0, (refData.stock2 || 0) - curDis);
 
             if (modalStock2Subtype === "disassembly") {
               if (qty > curDis) {
-                throw new Error(`Insufficient Disassembly Stock 2! Available: ${curDis} pcs, requested: ${qty} pcs.`);
+                throw new Error(`Insufficient Unwrapped S2! Available: ${curDis} pcs, requested: ${qty} pcs.`);
               }
             } else {
               if (qty > curNorm) {
-                throw new Error(`Insufficient Normal Stock 2! Available: ${curNorm} pcs, requested: ${qty} pcs.`);
+                throw new Error(`Insufficient Normal S2! Available: ${curNorm} pcs, requested: ${qty} pcs.`);
               }
             }
 
@@ -635,14 +640,15 @@ export default function DashboardOverview({
               id: transId,
               reference: modalRef,
               movementType: "STOCK 2 OUT",
-              stock: `Stock 2 (${modalStock2Subtype.toUpperCase()})`,
+              stock: s2DisplayLabel,
+              stock2Subtype: modalStock2Subtype,
               invoiceNumber: invNum,
               quantity: qty,
               expectedQty: qty,
               actualQty: qty,
               operatorName,
               timestamp: now,
-              notes: `Precosido Invoice Dispatch from ${modalStock2Subtype.toUpperCase()} Stock 2: ${invNum}${modalNote ? ` - ${modalNote}` : ""}`
+              notes: `Precosido Invoice Dispatch from ${s2DisplayLabel}: ${invNum}${modalNote ? ` - ${modalNote}` : ""}`
             });
 
             return {
@@ -658,7 +664,7 @@ export default function DashboardOverview({
             };
           }
         });
-        successMsg = `Successfully dispatched ${qty} pcs Precosido from ${modalStock2Subtype.toUpperCase()} Stock 2 (Invoice: ${invNum}).`;
+        successMsg = `Successfully dispatched ${qty} pcs Precosido from ${s2DisplayLabel} (Invoice: ${invNum}).`;
       } else if (activeModal === "villanova") {
         const invNum = modalInvoiceNumber.trim().toUpperCase() || "DELIVERY";
         const destination = modalDestination.trim() || "Villanova";
@@ -721,14 +727,14 @@ export default function DashboardOverview({
               stageName = "Stock 1";
             } else if (removeStockStage === "stock2") {
               if (modalStock2Subtype === "disassembly") {
-                if (qty > curDis) throw new Error(`Insufficient Disassembly Stock 2! Available: ${curDis} pcs, requested: ${qty} pcs.`);
+                if (qty > curDis) throw new Error(`Insufficient Unwrapped S2! Available: ${curDis} pcs, requested: ${qty} pcs.`);
                 newDis = curDis - qty;
               } else {
-                if (qty > curNorm) throw new Error(`Insufficient Normal Stock 2! Available: ${curNorm} pcs, requested: ${qty} pcs.`);
+                if (qty > curNorm) throw new Error(`Insufficient Normal S2! Available: ${curNorm} pcs, requested: ${qty} pcs.`);
                 newNorm = curNorm - qty;
               }
               s2 = newNorm + newDis;
-              stageName = `Stock 2 (${modalStock2Subtype.toUpperCase()})`;
+              stageName = s2DisplayLabel;
             } else if (removeStockStage === "stock3") {
               if (qty > s3) throw new Error(`Insufficient Stock 3! Available: ${s3} pcs, requested: ${qty} pcs.`);
               s3 = s3 - qty;
@@ -1841,7 +1847,7 @@ export default function DashboardOverview({
                                 : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                             }`}
                           >
-                            <span>NORMAL STOCK</span>
+                            <span>NORMAL S2</span>
                             <span className="text-[9px] font-normal text-slate-500 mt-0.5">Regular WIP</span>
                           </button>
                           <button
@@ -1853,8 +1859,8 @@ export default function DashboardOverview({
                                 : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                             }`}
                           >
-                            <span>DISASSEMBLY STOCK</span>
-                            <span className="text-[9px] font-normal text-slate-500 mt-0.5">Recovered WIP</span>
+                            <span>UNWRAPPED S2</span>
+                            <span className="text-[9px] font-normal text-slate-500 mt-0.5">Returned / Unwrapped WIP</span>
                           </button>
                         </div>
                       </div>
@@ -1954,7 +1960,7 @@ export default function DashboardOverview({
                           : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                       }`}
                     >
-                      <span>NORMAL STOCK 2</span>
+                      <span>NORMAL S2</span>
                     </button>
                     <button
                       type="button"
@@ -1965,7 +1971,7 @@ export default function DashboardOverview({
                           : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                       }`}
                     >
-                      <span>DISASSEMBLY STOCK 2</span>
+                      <span>UNWRAPPED S2</span>
                     </button>
                   </div>
                 </div>
@@ -1993,7 +1999,7 @@ export default function DashboardOverview({
                                   : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                               }`}
                             >
-                              <div>NORMAL STOCK 2</div>
+                              <div>NORMAL S2</div>
                               <div className="text-[10px] font-normal text-slate-500 mt-0.5">{norm.toLocaleString()} PCS avail</div>
                             </button>
                             <button
@@ -2005,7 +2011,7 @@ export default function DashboardOverview({
                                   : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                               }`}
                             >
-                              <div>DISASSEMBLY STOCK 2</div>
+                              <div>UNWRAPPED S2</div>
                               <div className="text-[10px] font-normal text-slate-500 mt-0.5">{dis.toLocaleString()} PCS avail</div>
                             </button>
                           </>
@@ -2059,7 +2065,7 @@ export default function DashboardOverview({
                                   : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                               }`}
                             >
-                              <div>NORMAL STOCK 2</div>
+                              <div>NORMAL S2</div>
                               <div className="text-[10px] font-normal text-slate-500 mt-0.5">{norm.toLocaleString()} PCS avail</div>
                             </button>
                             <button
@@ -2071,7 +2077,7 @@ export default function DashboardOverview({
                                   : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                               }`}
                             >
-                              <div>DISASSEMBLY STOCK 2</div>
+                              <div>UNWRAPPED S2</div>
                               <div className="text-[10px] font-normal text-slate-500 mt-0.5">{dis.toLocaleString()} PCS avail</div>
                             </button>
                           </>
@@ -2174,7 +2180,7 @@ export default function DashboardOverview({
                                       : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                                   }`}
                                 >
-                                  <div>NORMAL STOCK 2</div>
+                                  <div>NORMAL S2</div>
                                   <div className="text-[10px] font-normal text-slate-500 mt-0.5">{norm.toLocaleString()} PCS</div>
                                 </button>
                                 <button
@@ -2186,7 +2192,7 @@ export default function DashboardOverview({
                                       : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                                   }`}
                                 >
-                                  <div>DISASSEMBLY STOCK 2</div>
+                                  <div>UNWRAPPED S2</div>
                                   <div className="text-[10px] font-normal text-slate-500 mt-0.5">{dis.toLocaleString()} PCS</div>
                                 </button>
                               </>

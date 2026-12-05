@@ -136,8 +136,9 @@ export default function SupervisorWorkspace({
     e.preventDefault();
     if (!editOp || !onEditOperation) return;
     const qtyNum = Number(editQty);
-    if (isNaN(qtyNum) || qtyNum < 0) {
-      setActionError("Please enter a valid non-negative quantity.");
+    const allowZero = editOp.category === "adjustment";
+    if (!Number.isFinite(qtyNum) || (allowZero ? qtyNum < 0 : qtyNum <= 0)) {
+      setActionError(allowZero ? "Please enter a valid non-negative quantity." : "Please enter a valid quantity greater than 0.");
       return;
     }
     if (!editReason || editReason.trim() === "") {
@@ -419,17 +420,33 @@ export default function SupervisorWorkspace({
 
     // Add remaining standalone transactions
     standaloneTransactions.forEach(tx => {
-      const isReturn = tx.movementType === "RETURN S2->S1" || tx.movementType?.includes("RETURN");
+      const moveUpper = String(tx.movementType || "").toUpperCase();
+      const stockUpper = String(tx.stock || "").toUpperCase();
+      const isUnwrappedS2Return =
+        moveUpper === "RETURN S3->S2 (UNWRAPPED)" ||
+        moveUpper === "RETURN S3->S2" ||
+        moveUpper === "STOCK 3 OUT / UNWRAPPED S2 IN" ||
+        moveUpper === "STOCK 3 OUT / STOCK 2 IN (DISASSEMBLY)" ||
+        stockUpper === "STOCK 3 -> UNWRAPPED S2" ||
+        stockUpper === "STOCK 3 -> STOCK 2 (DISASSEMBLY)";
+      const isReturn = isUnwrappedS2Return || tx.movementType === "RETURN S2->S1" || tx.movementType?.includes("RETURN");
       const isReversal = tx.notes?.toLowerCase().includes("reversal") || tx.operatorName?.includes("Reversal") || tx.movementType?.includes("REMOVED");
 
       let category: UnifiedOperation["category"] = "transaction";
       let typeLabel: string = tx.movementType;
       let affectedStock = tx.stock || "Stock Balances";
 
-      if (isReturn) {
+      if (isUnwrappedS2Return && !isReversal) {
+        category = "return";
+        typeLabel = "S3 => UNWRAPPED S2";
+        affectedStock = "Stock 3 → Unwrapped S2";
+      } else if (isReturn && !isReversal) {
         category = "return";
         typeLabel = "S1 RETURN";
-        affectedStock = "Stock 2 → Stock 1";
+        affectedStock =
+          tx.movementType === "RETURN S3->S1" || tx.stock === "Stock 3 -> Stock 1"
+            ? "Stock 3 → Stock 1 (Legacy)"
+            : "Stock 2 → Stock 1";
       } else if (tx.movementType === "STOCK 1 IN") {
         category = "invoice";
         typeLabel = "S1 IN";
@@ -503,6 +520,7 @@ export default function SupervisorWorkspace({
         (operationsTypeFilter === "S2 OUT" && op.type === "S2 OUT") ||
         (operationsTypeFilter === "S3 OUT" && op.type === "S3 OUT") ||
         (operationsTypeFilter === "S1 RETURN" && op.type === "S1 RETURN") ||
+        (operationsTypeFilter === "S3 => UNWRAPPED S2" && op.type === "S3 => UNWRAPPED S2") ||
         (operationsTypeFilter === "INCOMPLETA" && op.type === "INCOMPLETA") ||
         (operationsTypeFilter === "PHYSICAL_INVENTORY" && op.type === "PHYSICAL_INVENTORY") ||
         (operationsTypeFilter === "DELETED" && (op.type.includes("DELETED") || op.type.includes("CANCELLED") || op.category === "admin" || op.type === "REVERSAL"));
@@ -534,6 +552,8 @@ export default function SupervisorWorkspace({
         return "bg-indigo-100 text-indigo-900 border-indigo-300 font-black";
       case "S1 RETURN":
         return "bg-cyan-100 text-cyan-900 border-cyan-300 font-black";
+      case "S3 => UNWRAPPED S2":
+        return "bg-purple-100 text-purple-900 border-purple-300 font-black";
       case "INCOMPLETA":
         return "bg-rose-100 text-rose-900 border-rose-300 font-black";
       case "PHYSICAL_INVENTORY":
@@ -683,7 +703,8 @@ export default function SupervisorWorkspace({
                   { value: "S2 => S3", label: "S2 => S3 (PRODUCTION)" },
                   { value: "S2 OUT", label: "S2 OUT (PRECOSIDO / SCRAP)" },
                   { value: "S3 OUT", label: "S3 OUT (SW DELIVERY / SCRAP)" },
-                  { value: "S1 RETURN", label: "S1 RETURN" },
+                  { value: "S1 RETURN", label: "S1 RETURN (S2 => S1)" },
+                  { value: "S3 => UNWRAPPED S2", label: "S3 => UNWRAPPED S2" },
                   { value: "INCOMPLETA", label: "INCOMPLETA (STOCK 1 OUT)" },
                   { value: "PHYSICAL_INVENTORY", label: "PHYSICAL_INVENTORY" },
                   { value: "DELETED", label: "DELETED / CANCELLED" }
@@ -937,6 +958,10 @@ export default function SupervisorWorkspace({
                                 {item.destinationStock === "Stock 3" ? (
                                   <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-emerald-50 text-emerald-600 border border-emerald-200">
                                     STOCK 3
+                                  </span>
+                                ) : item.destinationStock === "Stock 2" ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200">
+                                    STOCK 2
                                   </span>
                                 ) : (
                                   <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-blue-50 text-blue-600 border border-blue-200">

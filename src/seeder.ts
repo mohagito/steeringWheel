@@ -239,28 +239,25 @@ export const DEFAULT_REFERENCES: Reference[] = [
   }
 ];
 
-// Seed data - Exactly 3 active operational users
+// Public non-secret profile directory fallback (PINs are NEVER stored in frontend code or Firestore `users`)
 export const DEFAULT_USERS: User[] = [
   {
     id: "user_shifta",
     username: "shifta",
     fullName: "SHIFT A",
-    role: "operator",
-    pin: "1111"
+    role: "operator"
   },
   {
     id: "user_shiftb",
     username: "shiftb",
     fullName: "SHIFT B",
-    role: "operator",
-    pin: "2222"
+    role: "operator"
   },
   {
     id: "user_gonzalo",
     username: "gonzalo",
     fullName: "MANAGER",
-    role: "admin",
-    pin: "9472"
+    role: "admin"
   }
 ];
 
@@ -293,28 +290,7 @@ export async function seedDatabaseIfNeeded() {
   }
 
   try {
-    // 1. Ensure default users exist
-    const usersSnapshot = await getDocs(collection(db, "users"));
-    if (usersSnapshot.empty) {
-      console.log("Seeding default users...");
-      const userBatch = writeBatch(db);
-      DEFAULT_USERS.forEach((user) => {
-        userBatch.set(doc(db, "users", user.id), user);
-      });
-      await userBatch.commit();
-    } else {
-      // Migrate any existing GONZALO record to MANAGER
-      for (const d of usersSnapshot.docs) {
-        const u = d.data();
-        if (u.username === "gonzalo" && u.fullName === "GONZALO") {
-          try {
-            await updateDoc(doc(db, "users", d.id), { fullName: "MANAGER" });
-          } catch (e) {
-            console.warn("Could not auto-migrate user fullName:", e);
-          }
-        }
-      }
-    }
+    // 1. User accounts & credentials are managed strictly server-side via Admin SDK (never seeded from browser)
 
     // 2. Ensure references exist if collection is empty
     const refsSnapshot = await getDocs(collection(db, "references"));
@@ -424,13 +400,7 @@ export async function resetDatabaseToPristineState() {
       await batch.commit();
     }
 
-    // 3. Reset users to default team
-    await clearCollection("users");
-    const userBatch = writeBatch(db);
-    DEFAULT_USERS.forEach((user) => {
-      userBatch.set(doc(db, "users", user.id), user);
-    });
-    await userBatch.commit();
+    // 3. User accounts & auth_credentials are preserved and managed strictly server-side (never wiped from client)
 
     console.log("Database successfully reset to pristine state with 0 stock.");
   } catch (error) {

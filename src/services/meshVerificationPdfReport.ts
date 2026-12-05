@@ -14,6 +14,7 @@ export interface PdfReportLineRow {
   description: string;
   excelQty: number;
   scannedQty: number;
+  originalScannedQty?: number;
   difference: number;
   addedToStock1: number;
   stock1Before: number | null;
@@ -29,6 +30,7 @@ export interface PdfInvoiceReportData {
   excelTotalQty: number;
   excelRefCount: number;
   scannedTotalQty: number;
+  originalScannedTotalQty?: number;
   scannedBoxCount: number;
   difference: number;
   addedToStock1: number;
@@ -197,17 +199,20 @@ export function buildMeshVerificationInvoicePdf(
   }
 
   // Right: Invoice Number, Status Badge, Date/Supplier Metadata
-  let badgeText = "PENDING SCAN";
-  let badgeFill: [number, number, number] = [217, 119, 6];
+  let badgeText = "PENDING";
+  let badgeFill: [number, number, number] = [100, 116, 139];
   if (report.isStockPosted) {
-    badgeText = report.isExactMatch ? "POSTED - MATCH" : "POSTED - DIFF";
-    badgeFill = report.isExactMatch ? [5, 150, 105] : [217, 119, 6];
+    badgeText = "APPROVED";
+    badgeFill = [5, 150, 105];
   } else if (report.needsRecovery) {
     badgeText = "NEEDS RECOVERY";
     badgeFill = [225, 29, 72];
   } else if (pub.status === "rejected") {
     badgeText = "REJECTED";
-    badgeFill = [100, 116, 139];
+    badgeFill = [190, 18, 60];
+  } else if (pub.status === "operator_submitted") {
+    badgeText = "VERIFIED";
+    badgeFill = [37, 99, 235];
   }
 
   const badgeW = 34;
@@ -338,14 +343,29 @@ export function buildMeshVerificationInvoicePdf(
   const cardW = (contentWidth - cardGap * 3) / 4;
   const cardH = 21;
 
-  const diffIsZero = report.difference === 0 && Boolean(latestAttempt);
-  const diffBg = diffIsZero ? EMERALD_50 : report.difference < 0 ? ROSE_50 : AMBER_50;
-  const diffBorder: [number, number, number] = diffIsZero
+  const hasScan = Boolean(latestAttempt);
+  const diffIsZero = hasScan && report.difference === 0;
+  const diffBg = !hasScan
+    ? SLATE_50
+    : diffIsZero
+    ? EMERALD_50
+    : report.difference < 0
+    ? ROSE_50
+    : AMBER_50;
+  const diffBorder: [number, number, number] = !hasScan
+    ? SLATE_200
+    : diffIsZero
     ? [167, 243, 208]
     : report.difference < 0
     ? [254, 205, 211]
     : [253, 230, 138];
-  const diffText = diffIsZero ? EMERALD_800 : report.difference < 0 ? ROSE_700 : AMBER_800;
+  const diffText = !hasScan
+    ? SLATE_500
+    : diffIsZero
+    ? EMERALD_800
+    : report.difference < 0
+    ? ROSE_700
+    : AMBER_800;
 
   const cards = [
     {
@@ -359,17 +379,23 @@ export function buildMeshVerificationInvoicePdf(
     },
     {
       title: "2. OPERATOR SCANNED",
-      value: `${formatNum(report.scannedTotalQty)} PCS`,
-      sub: `${report.scannedBoxCount} box scan(s)`,
+      value: hasScan ? `${formatNum(report.scannedTotalQty)} PCS` : "Pending",
+      sub: !hasScan
+        ? "Awaiting operator"
+        : pub.modifiedAfterScanning &&
+          typeof report.originalScannedTotalQty === "number" &&
+          report.originalScannedTotalQty !== report.scannedTotalQty
+        ? `Orig scan: ${formatNum(report.originalScannedTotalQty)} PCS`
+        : `${report.scannedBoxCount} box scan(s)`,
       bg: INDIGO_50,
       border: [199, 210, 254] as [number, number, number],
       titleColor: INDIGO_800,
-      valColor: NAVY
+      valColor: hasScan ? NAVY : SLATE_500
     },
     {
       title: "3. DIFFERENCE (SCAN - EXCEL)",
-      value: `${formatDiff(report.difference)} PCS`,
-      sub: !latestAttempt
+      value: hasScan ? `${formatDiff(report.difference)} PCS` : "Pending",
+      sub: !hasScan
         ? "Pending scan"
         : report.difference === 0
         ? "Exact match"
@@ -455,13 +481,21 @@ export function buildMeshVerificationInvoicePdf(
     pdfSafeText(line.reference),
     pdfSafeText(line.description || "-"),
     formatNum(line.excelQty),
-    line.boxCount > 0 ? `${formatNum(line.scannedQty)} (${line.boxCount}b)` : formatNum(line.scannedQty),
-    formatDiff(line.difference),
+    !hasScan
+      ? "-"
+      : line.modifiedAfterScanning && typeof line.originalScannedQty === "number"
+      ? `${formatNum(line.scannedQty)}\n(Orig: ${formatNum(line.originalScannedQty)})`
+      : line.boxCount > 0
+      ? `${formatNum(line.scannedQty)} (${line.boxCount}b)`
+      : formatNum(line.scannedQty),
+    hasScan ? formatDiff(line.difference) : "Pending",
     line.addedToStock1 > 0 ? `+${formatNum(line.addedToStock1)}` : "0",
     line.stock1Before !== null && line.stock1After !== null
       ? `${formatNum(line.stock1Before)} -> ${formatNum(line.stock1After)}`
       : "-",
-    line.modifiedAfterScanning
+    !hasScan
+      ? "PENDING"
+      : line.modifiedAfterScanning
       ? `${getLineStatusText(line.status)}\n(Modified)`
       : getLineStatusText(line.status)
   ]);
@@ -489,8 +523,8 @@ export function buildMeshVerificationInvoicePdf(
         `TOTAL (${report.lines.length} REFS)`,
         "",
         formatNum(report.excelTotalQty),
-        formatNum(report.scannedTotalQty),
-        formatDiff(report.difference),
+        hasScan ? formatNum(report.scannedTotalQty) : "-",
+        hasScan ? formatDiff(report.difference) : "Pending",
         `+${formatNum(report.addedToStock1)}`,
         "",
         report.isExactMatch ? "MATCH" : report.hasDiscrepancy ? "DIFF" : "PENDING"
@@ -569,6 +603,80 @@ export function buildMeshVerificationInvoicePdf(
       }
     }
   });
+
+  // =========================================================================
+  // 5B. POST-SCAN CORRECTION HISTORY (IF MODIFIED AFTER SCANNING)
+  // =========================================================================
+  if (pub.postScanAdjustments && pub.postScanAdjustments.length > 0) {
+    const lastTableY = ((doc as any).lastAutoTable?.finalY ?? y) + 7;
+    const startY = lastTableY > pageHeight - 40 ? (doc.addPage(), 18) : lastTableY;
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8.5);
+    doc.setTextColor(...AMBER_800);
+    doc.text(
+      `MODIFIED AFTER SCANNING - CORRECTION HISTORY (${pub.postScanAdjustments.length})`,
+      marginX,
+      startY
+    );
+
+    const adjBody = pub.postScanAdjustments.map((adj) => [
+      pdfSafeText(adj.reference),
+      typeof adj.originalScannedQty === "number" ? formatNum(adj.originalScannedQty) : "-",
+      `${formatNum(adj.oldQty)} -> ${formatNum(adj.newQty)}`,
+      formatDiff(adj.delta),
+      adj.transactionId === "PENDING_APPROVAL"
+        ? "Pending Approval"
+        : `${formatNum(adj.stock1Before)} -> ${formatNum(adj.stock1After)}`,
+      `${pdfSafeText(adj.modifiedBy)}\n${pdfSafeText(formatSystemDateTime(adj.modifiedAt))}`,
+      pdfSafeText(adj.reason),
+      pdfSafeText(adj.transactionId || "-")
+    ]);
+
+    autoTable(doc, {
+      startY: startY + 2.5,
+      margin: { left: marginX, right: marginX, bottom: 18 },
+      head: [
+        [
+          "Ref",
+          "Orig Scan",
+          "Old -> New",
+          "Delta",
+          "Stock 1 Audit",
+          "Manager / Date",
+          "Reason",
+          "Movement Ref"
+        ]
+      ],
+      body: adjBody,
+      theme: "grid",
+      styles: {
+        font: "helvetica",
+        fontSize: 6.8,
+        cellPadding: { top: 2, right: 1.8, bottom: 2, left: 1.8 },
+        lineColor: SLATE_200,
+        lineWidth: 0.2,
+        textColor: NAVY,
+        overflow: "linebreak"
+      },
+      headStyles: {
+        fillColor: AMBER_800,
+        textColor: [255, 255, 255],
+        fontStyle: "bold",
+        fontSize: 6.6
+      },
+      columnStyles: {
+        0: { cellWidth: 20, fontStyle: "bold" },
+        1: { cellWidth: 14, halign: "right" },
+        2: { cellWidth: 20, halign: "right", fontStyle: "bold" },
+        3: { cellWidth: 13, halign: "right", fontStyle: "bold" },
+        4: { cellWidth: 24, halign: "right" },
+        5: { cellWidth: 28 },
+        6: { cellWidth: 38 },
+        7: { cellWidth: 25, fontSize: 6.2, textColor: SLATE_500 }
+      }
+    });
+  }
 
   // =========================================================================
   // 6. SIMPLE PAGE FOOTERS ON EVERY PAGE

@@ -4,12 +4,14 @@ import { motion } from "motion/react";
 
 interface ModuleSelectionProps {
   onSelectModule: (module: "meshes" | "bezel") => void;
+  onPrefetchModule?: (module: "meshes" | "bezel") => void;
   currentUser: User;
   onLogout: () => void;
 }
 
 export default function ModuleSelection({
   onSelectModule,
+  onPrefetchModule,
   currentUser,
   onLogout,
 }: ModuleSelectionProps) {
@@ -44,6 +46,8 @@ export default function ModuleSelection({
           whileHover={{ scale: 1.01 }}
           whileTap={{ scale: 0.98 }}
           onClick={() => onSelectModule("meshes")}
+          onMouseEnter={() => onPrefetchModule?.("meshes")}
+          onFocus={() => onPrefetchModule?.("meshes")}
           id="btn-select-module-meshes"
           className="w-full h-20 sm:h-24 bg-[#0d223a] hover:bg-[#122e4e] text-white border-2 border-blue-500/60 hover:border-blue-400 rounded-xl flex items-center justify-center font-bold tracking-widest text-xl sm:text-2xl uppercase transition-all shadow-xl shadow-blue-950/40 cursor-pointer active:scale-98"
         >
@@ -55,6 +59,8 @@ export default function ModuleSelection({
           whileHover={{ scale: 1.01 }}
           whileTap={{ scale: 0.98 }}
           onClick={() => onSelectModule("bezel")}
+          onMouseEnter={() => onPrefetchModule?.("bezel")}
+          onFocus={() => onPrefetchModule?.("bezel")}
           id="btn-select-module-bezel"
           className="w-full h-20 sm:h-24 bg-[#0c1624] hover:bg-[#121f33] text-slate-200 hover:text-white border-2 border-slate-700/80 hover:border-slate-500 rounded-xl flex items-center justify-center font-bold tracking-widest text-xl sm:text-2xl uppercase transition-all shadow-xl cursor-pointer active:scale-98"
         >

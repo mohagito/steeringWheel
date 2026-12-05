@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useMemo, useDeferredValue } from "react";
 import { Reference } from "../types";
 import { Search, ChevronDown, Check, X, Package, Layers } from "lucide-react";
 
@@ -15,7 +15,7 @@ interface CustomReferenceSelectProps {
   includeInactive?: boolean;
 }
 
-export const CustomReferenceSelect: React.FC<CustomReferenceSelectProps> = ({
+export const CustomReferenceSelect: React.FC<CustomReferenceSelectProps> = React.memo(({
   references = [],
   value,
   onChange,
@@ -29,15 +29,20 @@ export const CustomReferenceSelect: React.FC<CustomReferenceSelectProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
+  const deferredSearch = useDeferredValue(searchTerm);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const selectedRef = references.find(
-    (r) => (r.code || "").toUpperCase() === (value || "").trim().toUpperCase()
+  const normalizedValue = (value || "").trim().toUpperCase();
+
+  const selectedRef = useMemo(
+    () => references.find((r) => (r.code || "").toUpperCase() === normalizedValue),
+    [references, normalizedValue]
   );
 
-  // Close when clicking outside
+  // Close when clicking outside — only register global listener while open
   useEffect(() => {
+    if (!isOpen) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setIsOpen(false);
@@ -45,35 +50,37 @@ export const CustomReferenceSelect: React.FC<CustomReferenceSelectProps> = ({
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [isOpen]);
 
   // Auto-focus search input when opened
   useEffect(() => {
     if (isOpen) {
-      setTimeout(() => {
+      const frame = requestAnimationFrame(() => {
         searchInputRef.current?.focus();
-      }, 50);
+      });
+      return () => cancelAnimationFrame(frame);
     } else {
       setSearchTerm("");
     }
   }, [isOpen]);
 
-  const filteredReferences = references.filter((r) => {
-    // By default, exclude inactive references unless includeInactive is true or it's currently selected
-    const isSelected = (r.code || "").toUpperCase() === (value || "").trim().toUpperCase();
-    if (!includeInactive && r.active === false && !isSelected) {
-      return false;
-    }
-
-    if (!searchTerm.trim()) return true;
-    const q = (searchTerm || "").toLowerCase().trim();
-    return (
-      (r.code || "").toLowerCase().includes(q) ||
-      (r.description && r.description.toLowerCase().includes(q)) ||
-      (r.customer && r.customer.toLowerCase().includes(q)) ||
-      (r.id && r.id.toLowerCase().includes(q))
-    );
-  });
+  const filteredReferences = useMemo(() => {
+    if (!isOpen) return [];
+    const q = (deferredSearch || "").toLowerCase().trim();
+    return references.filter((r) => {
+      const isSelected = (r.code || "").toUpperCase() === normalizedValue;
+      if (!includeInactive && r.active === false && !isSelected) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (r.code || "").toLowerCase().includes(q) ||
+        (r.description && r.description.toLowerCase().includes(q)) ||
+        (r.customer && r.customer.toLowerCase().includes(q)) ||
+        (r.id && r.id.toLowerCase().includes(q))
+      );
+    });
+  }, [isOpen, references, normalizedValue, includeInactive, deferredSearch]);
 
   const handleSelect = (code: string) => {
     onChange(code);
@@ -268,4 +275,4 @@ export const CustomReferenceSelect: React.FC<CustomReferenceSelectProps> = ({
       )}
     </div>
   );
-};
+});

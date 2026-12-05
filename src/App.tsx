@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, lazy, Suspense } from "react";
+import { useState, useEffect, useMemo, useCallback, useTransition, useRef, lazy, Suspense } from "react";
 import { 
   collection, onSnapshot, doc, addDoc, updateDoc, deleteDoc, setDoc, query, orderBy, getDoc, getDocs, writeBatch, runTransaction, serverTimestamp
 } from "firebase/firestore";
@@ -7,29 +7,95 @@ import { seedDatabaseIfNeeded, resetDatabaseToPristineState } from "./seeder";
 import { Box, Adjustment, User, Reference, Delivery, Production, InventoryTransaction, ScrapEntry, ReceivingInvoice, ScannedInvoiceBox, DisassemblyEntry, ArchivedInvoice, MeshExcelInvoicePublic } from "./types";
 import { compareTimestampsDesc, getMoroccoTodayDateString, normalizeDocTimestamps } from "./utils/timeUtils";
 import RoleGate from "./components/RoleGate";
-import DashboardOverview from "./components/DashboardOverview";
-import OperatorWorkspace from "./components/OperatorWorkspace";
-import SupervisorWorkspace from "./components/SupervisorWorkspace";
-import AdminWorkspace from "./components/AdminWorkspace";
-import StockWorkspace from "./components/StockWorkspace";
-import DeliveriesWorkspace from "./components/DeliveriesWorkspace";
-import InvoiceArchiveWorkspace from "./components/InvoiceArchiveWorkspace";
-import ProductionWorkspace from "./components/ProductionWorkspace";
-import ScrapWorkspace from "./components/ScrapWorkspace";
-import ManageReferencesWorkspace from "./components/ManageReferencesWorkspace";
-import InvoicesWorkspace from "./components/InvoicesWorkspace";
-import RecordsWorkspace from "./components/RecordsWorkspace";
-import PegadasWorkspace from "./components/PegadasWorkspace";
 import ModuleSelection from "./components/ModuleSelection";
-import BezelWorkspace from "./components/BezelWorkspace";
-import DesassemblageWorkspace from "./components/DesassemblageWorkspace";
-import MeshInventoryWorkspace from "./components/MeshInventoryWorkspace";
-import MeshVerificationReportWorkspace from "./components/MeshVerificationReportWorkspace";
-
-import DailyProductionWorkspace from "./components/DailyProductionWorkspace";
 import { LowStockAlertModal } from "./components/LowStockAlertModal";
 import Swal from "sweetalert2";
-import { motion, AnimatePresence } from "motion/react";
+import { motion } from "motion/react";
+
+// Lazy-loaded workspaces with on-hover prefetching so initial load is lightweight and tab switches are instant
+const loadDashboardOverview = () => import("./components/DashboardOverview");
+const loadOperatorWorkspace = () => import("./components/OperatorWorkspace");
+const loadSupervisorWorkspace = () => import("./components/SupervisorWorkspace");
+const loadAdminWorkspace = () => import("./components/AdminWorkspace");
+const loadStockWorkspace = () => import("./components/StockWorkspace");
+const loadDeliveriesWorkspace = () => import("./components/DeliveriesWorkspace");
+const loadInvoiceArchiveWorkspace = () => import("./components/InvoiceArchiveWorkspace");
+const loadProductionWorkspace = () => import("./components/ProductionWorkspace");
+const loadScrapWorkspace = () => import("./components/ScrapWorkspace");
+const loadManageReferencesWorkspace = () => import("./components/ManageReferencesWorkspace");
+const loadInvoicesWorkspace = () => import("./components/InvoicesWorkspace");
+const loadRecordsWorkspace = () => import("./components/RecordsWorkspace");
+const loadPegadasWorkspace = () => import("./components/PegadasWorkspace");
+const loadBezelWorkspace = () => import("./components/BezelWorkspace");
+const loadDesassemblageWorkspace = () => import("./components/DesassemblageWorkspace");
+const loadMeshInventoryWorkspace = () => import("./components/MeshInventoryWorkspace");
+const loadMeshVerificationReportWorkspace = () => import("./components/MeshVerificationReportWorkspace");
+const loadDailyProductionWorkspace = () => import("./components/DailyProductionWorkspace");
+
+const DashboardOverview = lazy(loadDashboardOverview);
+const OperatorWorkspace = lazy(loadOperatorWorkspace);
+const SupervisorWorkspace = lazy(loadSupervisorWorkspace);
+const AdminWorkspace = lazy(loadAdminWorkspace);
+const StockWorkspace = lazy(loadStockWorkspace);
+const DeliveriesWorkspace = lazy(loadDeliveriesWorkspace);
+const InvoiceArchiveWorkspace = lazy(loadInvoiceArchiveWorkspace);
+const ProductionWorkspace = lazy(loadProductionWorkspace);
+const ScrapWorkspace = lazy(loadScrapWorkspace);
+const ManageReferencesWorkspace = lazy(loadManageReferencesWorkspace);
+const InvoicesWorkspace = lazy(loadInvoicesWorkspace);
+const RecordsWorkspace = lazy(loadRecordsWorkspace);
+const PegadasWorkspace = lazy(loadPegadasWorkspace);
+const BezelWorkspace = lazy(loadBezelWorkspace);
+const DesassemblageWorkspace = lazy(loadDesassemblageWorkspace);
+const MeshInventoryWorkspace = lazy(loadMeshInventoryWorkspace);
+const MeshVerificationReportWorkspace = lazy(loadMeshVerificationReportWorkspace);
+const DailyProductionWorkspace = lazy(loadDailyProductionWorkspace);
+
+const TAB_PREFETCHERS: Record<string, () => Promise<unknown>> = {
+  dashboard: loadDashboardOverview,
+  operator: loadOperatorWorkspace,
+  supervisor: loadSupervisorWorkspace,
+  admin: loadAdminWorkspace,
+  stock: loadStockWorkspace,
+  "stock-inventory": loadMeshInventoryWorkspace,
+  invoices: loadInvoicesWorkspace,
+  "verification-report": loadMeshVerificationReportWorkspace,
+  "invoice-archive": loadInvoiceArchiveWorkspace,
+  deliveries: loadDeliveriesWorkspace,
+  production: loadProductionWorkspace,
+  "daily-production-demo": loadDailyProductionWorkspace,
+  desassemblage: loadDesassemblageWorkspace,
+  scrap: loadScrapWorkspace,
+  "manage-references": loadManageReferencesWorkspace,
+  pegadas: loadPegadasWorkspace,
+  records: loadRecordsWorkspace,
+  bezel: loadBezelWorkspace
+};
+
+const prefetchedChunks = new Set<string>();
+function prefetchTab(tabKey: string) {
+  if (prefetchedChunks.has(tabKey)) return;
+  const loader = TAB_PREFETCHERS[tabKey];
+  if (!loader) return;
+  prefetchedChunks.add(tabKey);
+  loader().catch(() => {
+    prefetchedChunks.delete(tabKey);
+  });
+}
+
+function WorkspaceSkeleton() {
+  return (
+    <div className="max-w-7xl mx-auto py-8 space-y-4 animate-pulse">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="h-24 rounded-xl bg-white border border-slate-200/80" />
+        <div className="h-24 rounded-xl bg-white border border-slate-200/80" />
+        <div className="h-24 rounded-xl bg-white border border-slate-200/80" />
+        <div className="h-24 rounded-xl bg-white border border-slate-200/80" />
+      </div>
+      <div className="h-72 rounded-xl bg-white border border-slate-200/80" />
+    </div>
+  );
+}
 import { 
   LayoutDashboard, Scan, ClipboardCheck, Settings, LogOut, 
   RefreshCw, CheckSquare, Shield, HelpCircle, Database, Truck, Factory, Trash2, FolderTree, FileText,
@@ -37,6 +103,13 @@ import {
 } from "lucide-react";
 import { subscribeToArchivedInvoices } from "./services/invoiceArchiveService";
 import { subscribeToMeshExcelInvoices } from "./services/meshExcelWorkflowService";
+import {
+  subscribeToVerifiedAuthSession,
+  signOutVerifiedSession,
+  apiCreateUser,
+  apiUpdateUser,
+  apiDeleteUser
+} from "./services/authClientService";
 import {
   executeProtectedDeliveries,
   executeProtectedTransfer,
@@ -69,18 +142,80 @@ import {
   assertCanManageUser
 } from "./services/protectionLayer";
 
+const REFERENCES_CACHE_KEY = "epp_snap_references_v1";
+
+function readCachedReferences(): Reference[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(REFERENCES_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedReferences(list: Reference[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(REFERENCES_CACHE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota / private mode restrictions
+  }
+}
+
+function clearAllStockCaches(): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(REFERENCES_CACHE_KEY);
+    localStorage.removeItem("epp_snap_bezel_references_v1");
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+type SecondaryCollectionKey =
+  | "boxes"
+  | "adjustments"
+  | "deliveries"
+  | "productions"
+  | "daily_productions"
+  | "transactions"
+  | "scraps"
+  | "invoices"
+  | "mesh_excel_invoices"
+  | "archived_invoices"
+  | "disassemblies"
+  | "users";
+
+const TAB_SECONDARY_COLLECTIONS: Record<string, SecondaryCollectionKey[]> = {
+  dashboard: ["transactions", "scraps", "boxes", "adjustments"],
+  stock: ["boxes", "adjustments", "transactions"],
+  "stock-inventory": [],
+  invoices: ["invoices", "mesh_excel_invoices", "transactions", "deliveries"],
+  "verification-report": ["mesh_excel_invoices", "transactions"],
+  "invoice-archive": ["archived_invoices", "deliveries"],
+  deliveries: ["deliveries"],
+  production: ["productions", "daily_productions"],
+  "daily-production-demo": ["productions", "daily_productions"],
+  desassemblage: ["disassemblies"],
+  scrap: ["scraps"],
+  "manage-references": ["boxes", "transactions", "deliveries", "productions", "scraps", "adjustments"],
+  operator: ["invoices", "mesh_excel_invoices", "boxes", "adjustments"],
+  pegadas: ["transactions"],
+  records: ["transactions", "invoices"],
+  supervisor: ["boxes", "adjustments", "deliveries", "productions", "transactions", "scraps", "invoices"],
+  admin: ["users"]
+};
+
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<User | null>(() => {
-    try {
-      const saved = sessionStorage.getItem("epp_current_user");
-      return saved ? JSON.parse(saved) : null;
-    } catch (e) {
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authInitialized, setAuthInitialized] = useState(false);
   const [boxes, setBoxes] = useState<Box[]>([]);
   const [adjustments, setAdjustments] = useState<Adjustment[]>([]);
-  const [references, setReferences] = useState<Reference[]>([]);
+  const [references, setReferences] = useState<Reference[]>(() => readCachedReferences());
+  const [referencesSynced, setReferencesSynced] = useState(false);
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [productions, setProductions] = useState<Production[]>([]);
   const [dailyProductions, setDailyProductions] = useState<Production[]>([]);
@@ -92,36 +227,21 @@ export default function App() {
   const [disassemblies, setDisassemblies] = useState<DisassemblyEntry[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
+  const secondaryUnsubsRef = useRef<Partial<Record<SecondaryCollectionKey, () => void>>>({});
+  const seedCheckedRef = useRef(false);
   const [stockInventoryInitialRef, setStockInventoryInitialRef] = useState<string>("");
   const [activeTab, setActiveTab] = useState<"dashboard" | "stock" | "stock-inventory" | "invoices" | "verification-report" | "invoice-archive" | "operator" | "pegadas" | "records" | "supervisor" | "admin" | "deliveries" | "production" | "daily-production-demo" | "desassemblage" | "scrap" | "manage-references">(() => {
     try {
-      const savedUser = sessionStorage.getItem("epp_current_user");
       const savedTab = sessionStorage.getItem("epp_active_tab") as any;
-      if (savedUser) {
-        const u: User = JSON.parse(savedUser);
-        if (u.role === "admin" && savedTab === "records") {
-          return "dashboard";
-        }
-        if (savedTab && savedTab !== "blue-material") return savedTab;
-        return u.role === "operator" ? "operator" : "dashboard";
-      }
       if (savedTab && savedTab !== "blue-material") return savedTab;
     } catch (e) {}
     return "dashboard";
   });
   const [activeModule, setActiveModule] = useState<"meshes" | "bezel" | null>(() => {
     try {
-      const savedUser = sessionStorage.getItem("epp_current_user");
       const savedModule = sessionStorage.getItem("epp_active_module");
-      if (savedUser) {
-        const u: User = JSON.parse(savedUser);
-        if (u.role === "operator") {
-          return "meshes";
-        }
-        if (savedModule === "meshes" || savedModule === "bezel") {
-          return savedModule;
-        }
-        return null;
+      if (savedModule === "meshes" || savedModule === "bezel") {
+        return savedModule;
       }
     } catch (e) {}
     return null;
@@ -171,14 +291,26 @@ export default function App() {
     return combined;
   }, [productions, dailyProductions]);
 
+  // Subscribe to verified Firebase Auth ID token & Custom Claims (never trusts sessionStorage)
+  useEffect(() => {
+    const unsubscribe = subscribeToVerifiedAuthSession((verifiedUser) => {
+      setCurrentUser(verifiedUser);
+      setAuthInitialized(true);
+      setLoading(false);
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
   useEffect(() => {
     if (currentUser) {
-      sessionStorage.setItem("epp_current_user", JSON.stringify(currentUser));
       if (currentUser.role === "admin" && activeTab === "records") {
         setActiveTab("dashboard");
       }
-    } else {
-      sessionStorage.removeItem("epp_current_user");
+      if (currentUser.role === "operator" && activeTab === "admin") {
+        setActiveTab("operator");
+      }
     }
   }, [currentUser, activeTab]);
 
@@ -223,325 +355,383 @@ export default function App() {
     }
   }, [pendingDeepLinkMeshInvoiceId, currentUser]);
 
-  const handleOpenStockInventory = (refCode?: string) => {
+  const [, startTabTransition] = useTransition();
+
+  const navigateTab = useCallback((nextTab: any) => {
+    prefetchTab(nextTab);
+    startTabTransition(() => {
+      setActiveTab(nextTab);
+    });
+  }, []);
+
+  const handleOpenStockInventory = useCallback((refCode?: string) => {
     setStockInventoryInitialRef(refCode || "");
-    setActiveTab("stock-inventory");
-  };
+    navigateTab("stock-inventory");
+  }, [navigateTab]);
 
-  // Sync state with Firestore on mount
+  const handleSnapshotError = useCallback((colName: string) => (error: any) => {
+    if (
+      error?.code === "unavailable" ||
+      error?.code === "resource-exhausted" ||
+      error?.message?.includes("offline") ||
+      error?.message?.includes("Could not reach Cloud Firestore") ||
+      error?.message?.includes("Quota limit exceeded") ||
+      error?.message?.includes("quota")
+    ) {
+      console.info(`Firestore ${colName} operating in resilient offline/cache mode.`);
+    } else {
+      console.warn(`Firestore subscription notice for ${colName}:`, error?.message || error);
+    }
+  }, []);
+
+  // PRIORITY 1: Subscribe to `references` immediately once authenticated (even on Module Selection!)
+  // Only ~18 tiny docs (<5 KB) — drives ALL stock numbers so stock loads immediately and NEVER flashes 0.
   useEffect(() => {
-    let unsubBoxes: (() => void) | null = null;
-    let unsubAdjustments: (() => void) | null = null;
-    let unsubReferences: (() => void) | null = null;
-    let unsubUsers: (() => void) | null = null;
-    let unsubDeliveries: (() => void) | null = null;
-    let unsubProductions: (() => void) | null = null;
-    let unsubDailyProductions: (() => void) | null = null;
-    let unsubTransactions: (() => void) | null = null;
-    let unsubScraps: (() => void) | null = null;
-    let unsubInvoices: (() => void) | null = null;
-    let unsubMeshExcelInvoices: (() => void) | null = null;
-    let unsubArchivedInvoices: (() => void) | null = null;
-    let unsubDisassemblies: (() => void) | null = null;
-
-    const handleSnapshotError = (colName: string) => (error: any) => {
-      if (
-        error?.code === "unavailable" ||
-        error?.code === "resource-exhausted" ||
-        error?.message?.includes("offline") ||
-        error?.message?.includes("Could not reach Cloud Firestore") ||
-        error?.message?.includes("Quota limit exceeded") ||
-        error?.message?.includes("quota")
-      ) {
-        console.info(`Firestore ${colName} operating in resilient offline/cache mode.`);
-      } else {
-        console.warn(`Firestore subscription notice for ${colName}:`, error?.message || error);
-      }
-    };
-
-    // Safety timeout: Ensure loading screen NEVER freezes or traps the application (guaranteed transition within 1s)
-    const safetyTimeout = setTimeout(() => {
-      setLoading(false);
-    }, 1000);
-
-    // 1. Run background seeding and rogue records audit asynchronously without blocking listeners
-    (async () => {
-      try {
-        await seedDatabaseIfNeeded();
-      } catch (err) {
-        console.warn("Background seed notice:", err);
-      }
-
-      // Purge any rogue return documents mistakenly written into the deliveries collection
-      try {
-        const delivSnap = await getDocs(collection(db, "deliveries"));
-        const batch = writeBatch(db);
-        let count = 0;
-        delivSnap.forEach((docSnap) => {
-          const data = docSnap.data();
-          const invNum = String(data.invoiceNumber || "").trim().toUpperCase();
-          const delType = String(data.deliveryType || "").toUpperCase();
-          const docId = docSnap.id.toLowerCase();
-          const notes = String(data.notes || "").toUpperCase();
-
-          const isRogueReturn =
-            invNum === "A905220396" ||
-            delType.includes("RETURN") ||
-            docId.startsWith("deliv-zdf") ||
-            notes.includes("RETURN ZF") ||
-            notes.includes("RETURN ZDF");
-
-          if (isRogueReturn) {
-            batch.delete(docSnap.ref);
-            count++;
-          }
-        });
-        if (count > 0) {
-          await batch.commit();
-          console.info(`Purged ${count} rogue return records from deliveries collection.`);
-        }
-      } catch (err) {
-        console.warn("Notice running deliveries audit:", err);
-      }
-    })();
-
-    // 2. Subscribe to Users FIRST so authentication is available immediately
-    try {
-      unsubUsers = onSnapshot(
-        collection(db, "users"), 
-        (snapshot) => {
-          const usersList: User[] = [];
-          snapshot.forEach((doc) => {
-            usersList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as User);
-          });
-          setUsers(usersList);
-          setLoading(false);
-        },
-        (error) => {
-          console.warn("Notice subscribing to users:", error);
-          setLoading(false);
-        }
-      );
-    } catch (err) {
-      console.warn("Could not initialize users subscription:", err);
-      setLoading(false);
+    if (!authInitialized) return;
+    if (!currentUser) {
+      setReferences([]);
+      setReferencesSynced(false);
+      seedCheckedRef.current = false;
+      return;
     }
 
-    // 3. Real-time subscriptions to remaining Firestore collections
+    // Hydrate instantly from local snapshot cache so stock is visible at 0ms while live sync runs
+    const cached = readCachedReferences();
+    if (cached.length > 0) {
+      setReferences((prev) => (prev.length > 0 ? prev : cached));
+    }
+
+    let unsubReferences: (() => void) | null = null;
     try {
-      unsubBoxes = onSnapshot(
-        collection(db, "boxes"), 
-        (snapshot) => {
-          const boxesList: Box[] = [];
-          snapshot.forEach((doc) => {
-            boxesList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as Box);
-          });
-          // Sort boxes alphabetically by barcode
-          boxesList.sort((a, b) => a.barcode.localeCompare(b.barcode));
-          setBoxes(boxesList);
-        },
-        handleSnapshotError("boxes")
-      );
-
-      // Sort adjustments by timestamp descending
-      unsubAdjustments = onSnapshot(
-        collection(db, "adjustments"), 
-        (snapshot) => {
-          const adjList: Adjustment[] = [];
-          snapshot.forEach((doc) => {
-            adjList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as Adjustment);
-          });
-          adjList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
-          setAdjustments(adjList);
-        },
-        handleSnapshotError("adjustments")
-      );
-
       unsubReferences = onSnapshot(
         collection(db, "references"),
         (snapshot) => {
           const refList: Reference[] = [];
-          snapshot.forEach((doc) => {
-            refList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as Reference);
+          snapshot.forEach((docSnap) => {
+            refList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as Reference);
           });
           refList.sort((a, b) => a.code.localeCompare(b.code));
           setReferences(refList);
-        },
-        handleSnapshotError("references")
-      );
-
-      // Subscribing to Deliveries collection
-      unsubDeliveries = onSnapshot(
-        collection(db, "deliveries"),
-        (snapshot) => {
-          const delList: Delivery[] = [];
-          const rogueRefs: any[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            const invNum = String(data.invoiceNumber || "").trim().toUpperCase();
-            const delType = String(data.deliveryType || "").toUpperCase();
-            const docId = docSnap.id.toLowerCase();
-            const notes = String(data.notes || "").toUpperCase();
-
-            const isRogueReturn =
-              invNum === "A905220396" ||
-              delType.includes("RETURN") ||
-              docId.startsWith("deliv-zdf") ||
-              notes.includes("RETURN ZF") ||
-              notes.includes("RETURN ZDF");
-
-            if (isRogueReturn) {
-              rogueRefs.push(docSnap.ref);
-              return; // Do NOT include in deliveries state!
-            }
-
-            delList.push({ id: docSnap.id, ...normalizeDocTimestamps(data) } as Delivery);
-          });
-
-          // Asynchronously purge any rogue records from Firestore
-          if (rogueRefs.length > 0) {
-            rogueRefs.forEach((ref) => {
-              deleteDoc(ref).catch((err) => console.info("Notice purging rogue delivery doc:", err));
-            });
+          setReferencesSynced(true);
+          setLoading(false);
+          if (refList.length > 0) {
+            writeCachedReferences(refList);
           }
 
-          // Sort deliveries descending by timestamp
-          delList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
-          setDeliveries(delList);
+          // Only run seeder if live server confirms references collection is truly empty
+          if (
+            refList.length === 0 &&
+            !snapshot.metadata.fromCache &&
+            !seedCheckedRef.current &&
+            (currentUser.role === "admin" || currentUser.role === "supervisor")
+          ) {
+            seedCheckedRef.current = true;
+            seedDatabaseIfNeeded().catch((err) => console.warn("Background seed notice:", err));
+          }
         },
-        handleSnapshotError("deliveries")
+        (err) => {
+          handleSnapshotError("references")(err);
+          setReferencesSynced(true);
+          setLoading(false);
+        }
       );
-
-      // Subscribing to Productions collection
-      unsubProductions = onSnapshot(
-        collection(db, "productions"),
-        (snapshot) => {
-          const prodList: Production[] = [];
-          snapshot.forEach((doc) => {
-            prodList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as Production);
-          });
-          // Sort productions descending by date, then by timestamp
-          prodList.sort((a, b) => {
-            const dateDiff = compareTimestampsDesc(a.date, b.date);
-            if (dateDiff !== 0) return dateDiff;
-            return compareTimestampsDesc(a.timestamp, b.timestamp);
-          });
-          setProductions(prodList);
-        },
-        handleSnapshotError("productions")
-      );
-
-      // Subscribing to Daily Productions collection (Isolated workspace)
-      unsubDailyProductions = onSnapshot(
-        collection(db, "daily_productions"),
-        (snapshot) => {
-          const dList: Production[] = [];
-          snapshot.forEach((doc) => {
-            dList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as Production);
-          });
-          dList.sort((a, b) => {
-            const dateDiff = compareTimestampsDesc(a.date, b.date);
-            if (dateDiff !== 0) return dateDiff;
-            return compareTimestampsDesc(a.timestamp, b.timestamp);
-          });
-          setDailyProductions(dList);
-        },
-        handleSnapshotError("daily_productions")
-      );
-
-      unsubTransactions = onSnapshot(
-        collection(db, "transactions"),
-        (snapshot) => {
-          const transList: InventoryTransaction[] = [];
-          snapshot.forEach((doc) => {
-            transList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as InventoryTransaction);
-          });
-          transList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
-          setTransactions(transList);
-        },
-        handleSnapshotError("transactions")
-      );
-
-      unsubScraps = onSnapshot(
-        collection(db, "scraps"),
-        (snapshot) => {
-          const scrapList: ScrapEntry[] = [];
-          snapshot.forEach((doc) => {
-            scrapList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as ScrapEntry);
-          });
-          scrapList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
-          setScraps(scrapList);
-        },
-        handleSnapshotError("scraps")
-      );
-
-      unsubInvoices = onSnapshot(
-        collection(db, "invoices"),
-        (snapshot) => {
-          const invList: ReceivingInvoice[] = [];
-          snapshot.forEach((doc) => {
-            invList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as ReceivingInvoice);
-          });
-          invList.sort((a, b) => compareTimestampsDesc(a.createdAt, b.createdAt));
-          setInvoices(invList);
-        },
-        handleSnapshotError("invoices")
-      );
-
-      // Subscribing to Operator-safe blind Excel Mesh Verification metadata (NEVER subscribes to private expected data)
-      unsubMeshExcelInvoices = subscribeToMeshExcelInvoices(
-        (list) => {
-          setMeshExcelInvoices(list);
-        },
-        handleSnapshotError("mesh_excel_invoices")
-      );
-
-      // Subscribing to Archived Invoices repository
-      unsubArchivedInvoices = subscribeToArchivedInvoices(
-        (list) => {
-          setArchivedInvoices(list);
-        },
-        handleSnapshotError("archived_invoices")
-      );
-
-      unsubDisassemblies = onSnapshot(
-        collection(db, "disassemblies"),
-        (snapshot) => {
-          const dList: DisassemblyEntry[] = [];
-          snapshot.forEach((doc) => {
-            dList.push({ id: doc.id, ...normalizeDocTimestamps(doc.data()) } as DisassemblyEntry);
-          });
-          dList.sort((a, b) => {
-            const dateDiff = compareTimestampsDesc(a.date, b.date);
-            if (dateDiff !== 0) return dateDiff;
-            return compareTimestampsDesc(a.timestamp, b.timestamp);
-          });
-          setDisassemblies(dList);
-        },
-        handleSnapshotError("disassemblies")
-      );
-
     } catch (err) {
-      console.warn("Notice subscribing to Firestore collections:", err);
+      console.warn("Notice subscribing to references:", err);
+      setReferencesSynced(true);
+      setLoading(false);
     }
 
     return () => {
-      clearTimeout(safetyTimeout);
-      if (unsubBoxes) unsubBoxes();
-      if (unsubAdjustments) unsubAdjustments();
       if (unsubReferences) unsubReferences();
-      if (unsubDeliveries) unsubDeliveries();
-      if (unsubProductions) unsubProductions();
-      if (unsubDailyProductions) unsubDailyProductions();
-      if (unsubTransactions) unsubTransactions();
-      if (unsubScraps) unsubScraps();
-      if (unsubInvoices) unsubInvoices();
-      if (unsubMeshExcelInvoices) unsubMeshExcelInvoices();
-      if (unsubArchivedInvoices) unsubArchivedInvoices();
-      if (unsubDisassemblies) unsubDisassemblies();
-      if (unsubUsers) unsubUsers();
     };
+  }, [authInitialized, currentUser?.id, currentUser?.role, handleSnapshotError]);
+
+  // Helper: cleanly tear down all secondary Meshes listeners
+  const unsubscribeAllSecondary = useCallback(() => {
+    const map = secondaryUnsubsRef.current;
+    (Object.keys(map) as SecondaryCollectionKey[]).forEach((key) => {
+      try {
+        map[key]?.();
+      } catch {}
+      delete map[key];
+    });
   }, []);
+
+  // Tear down secondary listeners and clear state when logging out or leaving Meshes
+  useEffect(() => {
+    if (!authInitialized) return;
+    if (!currentUser) {
+      unsubscribeAllSecondary();
+      setBoxes([]);
+      setAdjustments([]);
+      setDeliveries([]);
+      setProductions([]);
+      setDailyProductions([]);
+      setTransactions([]);
+      setScraps([]);
+      setInvoices([]);
+      setMeshExcelInvoices([]);
+      setArchivedInvoices([]);
+      setDisassemblies([]);
+      setUsers([]);
+      return;
+    }
+    if (activeModule !== "meshes") {
+      unsubscribeAllSecondary();
+      setLoading(false);
+    }
+  }, [authInitialized, currentUser?.id, activeModule, unsubscribeAllSecondary]);
+
+  // Ensure all secondary listeners are cleaned up on unmount
+  useEffect(() => {
+    return () => {
+      unsubscribeAllSecondary();
+    };
+  }, [unsubscribeAllSecondary]);
+
+  // PRIORITY 2: Subscribe ONLY to the secondary collections needed by the currently active Meshes tab.
+  // Prevents a 13-collection simultaneous traffic jam on initial load while keeping visited tabs live & instant.
+  useEffect(() => {
+    if (!authInitialized || !currentUser || activeModule !== "meshes") return;
+
+    const ensureSubscribed = (key: SecondaryCollectionKey) => {
+      if (secondaryUnsubsRef.current[key]) return;
+
+      try {
+        switch (key) {
+          case "users":
+            if (currentUser.role !== "admin") return;
+            secondaryUnsubsRef.current.users = onSnapshot(
+              collection(db, "users"),
+              (snapshot) => {
+                const usersList: User[] = [];
+                snapshot.forEach((docSnap) => {
+                  const raw = normalizeDocTimestamps(docSnap.data());
+                  usersList.push({
+                    id: docSnap.id,
+                    username: raw.username,
+                    fullName: raw.fullName,
+                    role: raw.role
+                  } as User);
+                });
+                setUsers(usersList);
+              },
+              handleSnapshotError("users")
+            );
+            break;
+
+          case "boxes":
+            secondaryUnsubsRef.current.boxes = onSnapshot(
+              collection(db, "boxes"),
+              (snapshot) => {
+                const boxesList: Box[] = [];
+                snapshot.forEach((docSnap) => {
+                  boxesList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as Box);
+                });
+                boxesList.sort((a, b) => a.barcode.localeCompare(b.barcode));
+                setBoxes(boxesList);
+              },
+              handleSnapshotError("boxes")
+            );
+            break;
+
+          case "adjustments":
+            secondaryUnsubsRef.current.adjustments = onSnapshot(
+              collection(db, "adjustments"),
+              (snapshot) => {
+                const adjList: Adjustment[] = [];
+                snapshot.forEach((docSnap) => {
+                  adjList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as Adjustment);
+                });
+                adjList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
+                setAdjustments(adjList);
+              },
+              handleSnapshotError("adjustments")
+            );
+            break;
+
+          case "deliveries":
+            secondaryUnsubsRef.current.deliveries = onSnapshot(
+              collection(db, "deliveries"),
+              (snapshot) => {
+                const delList: Delivery[] = [];
+                const rogueRefs: any[] = [];
+                snapshot.forEach((docSnap) => {
+                  const data = docSnap.data();
+                  const invNum = String(data.invoiceNumber || "").trim().toUpperCase();
+                  const delType = String(data.deliveryType || "").toUpperCase();
+                  const docId = docSnap.id.toLowerCase();
+                  const notes = String(data.notes || "").toUpperCase();
+
+                  const isRogueReturn =
+                    invNum === "A905220396" ||
+                    delType.includes("RETURN") ||
+                    docId.startsWith("deliv-zdf") ||
+                    notes.includes("RETURN ZF") ||
+                    notes.includes("RETURN ZDF");
+
+                  if (isRogueReturn) {
+                    rogueRefs.push(docSnap.ref);
+                    return;
+                  }
+
+                  delList.push({ id: docSnap.id, ...normalizeDocTimestamps(data) } as Delivery);
+                });
+
+                if (rogueRefs.length > 0) {
+                  rogueRefs.forEach((ref) => {
+                    deleteDoc(ref).catch((err) => console.info("Notice purging rogue delivery doc:", err));
+                  });
+                }
+
+                delList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
+                setDeliveries(delList);
+              },
+              handleSnapshotError("deliveries")
+            );
+            break;
+
+          case "productions":
+            secondaryUnsubsRef.current.productions = onSnapshot(
+              collection(db, "productions"),
+              (snapshot) => {
+                const prodList: Production[] = [];
+                snapshot.forEach((docSnap) => {
+                  prodList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as Production);
+                });
+                prodList.sort((a, b) => {
+                  const dateDiff = compareTimestampsDesc(a.date, b.date);
+                  if (dateDiff !== 0) return dateDiff;
+                  return compareTimestampsDesc(a.timestamp, b.timestamp);
+                });
+                setProductions(prodList);
+              },
+              handleSnapshotError("productions")
+            );
+            break;
+
+          case "daily_productions":
+            secondaryUnsubsRef.current.daily_productions = onSnapshot(
+              collection(db, "daily_productions"),
+              (snapshot) => {
+                const dList: Production[] = [];
+                snapshot.forEach((docSnap) => {
+                  dList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as Production);
+                });
+                dList.sort((a, b) => {
+                  const dateDiff = compareTimestampsDesc(a.date, b.date);
+                  if (dateDiff !== 0) return dateDiff;
+                  return compareTimestampsDesc(a.timestamp, b.timestamp);
+                });
+                setDailyProductions(dList);
+              },
+              handleSnapshotError("daily_productions")
+            );
+            break;
+
+          case "transactions":
+            secondaryUnsubsRef.current.transactions = onSnapshot(
+              collection(db, "transactions"),
+              (snapshot) => {
+                const transList: InventoryTransaction[] = [];
+                snapshot.forEach((docSnap) => {
+                  transList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as InventoryTransaction);
+                });
+                transList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
+                setTransactions(transList);
+              },
+              handleSnapshotError("transactions")
+            );
+            break;
+
+          case "scraps":
+            secondaryUnsubsRef.current.scraps = onSnapshot(
+              collection(db, "scraps"),
+              (snapshot) => {
+                const scrapList: ScrapEntry[] = [];
+                snapshot.forEach((docSnap) => {
+                  scrapList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as ScrapEntry);
+                });
+                scrapList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
+                setScraps(scrapList);
+              },
+              handleSnapshotError("scraps")
+            );
+            break;
+
+          case "invoices":
+            secondaryUnsubsRef.current.invoices = onSnapshot(
+              collection(db, "invoices"),
+              (snapshot) => {
+                const invList: ReceivingInvoice[] = [];
+                snapshot.forEach((docSnap) => {
+                  invList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as ReceivingInvoice);
+                });
+                invList.sort((a, b) => compareTimestampsDesc(a.createdAt, b.createdAt));
+                setInvoices(invList);
+              },
+              handleSnapshotError("invoices")
+            );
+            break;
+
+          case "mesh_excel_invoices":
+            secondaryUnsubsRef.current.mesh_excel_invoices = subscribeToMeshExcelInvoices(
+              (list) => {
+                setMeshExcelInvoices(list);
+              },
+              handleSnapshotError("mesh_excel_invoices")
+            );
+            break;
+
+          case "archived_invoices":
+            secondaryUnsubsRef.current.archived_invoices = subscribeToArchivedInvoices(
+              (list) => {
+                setArchivedInvoices(list);
+              },
+              handleSnapshotError("archived_invoices")
+            );
+            break;
+
+          case "disassemblies":
+            secondaryUnsubsRef.current.disassemblies = onSnapshot(
+              collection(db, "disassemblies"),
+              (snapshot) => {
+                const dList: DisassemblyEntry[] = [];
+                snapshot.forEach((docSnap) => {
+                  dList.push({ id: docSnap.id, ...normalizeDocTimestamps(docSnap.data()) } as DisassemblyEntry);
+                });
+                dList.sort((a, b) => {
+                  const dateDiff = compareTimestampsDesc(a.date, b.date);
+                  if (dateDiff !== 0) return dateDiff;
+                  return compareTimestampsDesc(a.timestamp, b.timestamp);
+                });
+                setDisassemblies(dList);
+              },
+              handleSnapshotError("disassemblies")
+            );
+            break;
+        }
+      } catch (err) {
+        console.warn(`Notice subscribing to ${key}:`, err);
+      }
+    };
+
+    const needed = TAB_SECONDARY_COLLECTIONS[activeTab] || [];
+    needed.forEach(ensureSubscribed);
+
+    // Lightly subscribe to Verification Reports badge count after initial paint for managers/supervisors
+    let badgeTimer: ReturnType<typeof setTimeout> | null = null;
+    if (
+      (currentUser.role === "admin" || currentUser.role === "supervisor") &&
+      !secondaryUnsubsRef.current.mesh_excel_invoices
+    ) {
+      badgeTimer = setTimeout(() => ensureSubscribed("mesh_excel_invoices"), 350);
+    }
+
+    return () => {
+      if (badgeTimer) clearTimeout(badgeTimer);
+    };
+  }, [authInitialized, currentUser?.id, currentUser?.role, activeModule, activeTab, handleSnapshotError]);
 
   // Helper to remove undefined values before writing to Firestore
   const cleanUndefined = <T extends Record<string, any>>(obj: T): T => {
@@ -622,7 +812,7 @@ export default function App() {
   const handleDeleteProduction = async (productionId: string, reason?: string) => {
     const isDaily = dailyProductions.some(dp => dp.id === productionId);
     if (isDaily) {
-      await executeProtectedDeleteDailyProduction(productionId, currentUser?.fullName || "System", reason, false);
+      await executeProtectedDeleteDailyProduction(productionId, currentUser?.fullName || "System", reason, true);
     } else {
       await executeProtectedDeleteProduction(productionId, currentUser?.fullName || "System", productions, reason);
     }
@@ -633,7 +823,7 @@ export default function App() {
     if (!currentUser) throw new Error("No authenticated user session.");
     const isDaily = batchRecords.some(r => dailyProductions.some(dp => dp.id === r.id));
     if (isDaily) {
-      await executeProtectedDeleteDailyProductionBatch(batchRecords, currentUser.fullName, reason, false);
+      await executeProtectedDeleteDailyProductionBatch(batchRecords, currentUser.fullName, reason, true);
     } else {
       await executeProtectedDeleteBatch(batchRecords, currentUser.fullName, reason);
     }
@@ -684,12 +874,12 @@ export default function App() {
 
   const handleDeleteDailyProductionBatch = async (batchRecords: Production[], reason?: string) => {
     if (!currentUser) throw new Error("No authenticated user session.");
-    await executeProtectedDeleteDailyProductionBatch(batchRecords, currentUser.fullName, reason, false);
+    await executeProtectedDeleteDailyProductionBatch(batchRecords, currentUser.fullName, reason, true);
   };
 
   const handleDeleteDailyProduction = async (productionId: string, reason?: string) => {
     if (!currentUser) return;
-    await executeProtectedDeleteDailyProduction(productionId, currentUser.fullName, reason, false);
+    await executeProtectedDeleteDailyProduction(productionId, currentUser.fullName, reason, true);
   };
 
   const handleUpdateDailyProduction = async (
@@ -751,31 +941,105 @@ export default function App() {
     await executeProtectedApproveInvoice(invoiceId, currentUser.fullName);
   };
 
-  // Action: Cancel an entire receiving invoice with ZERO stock impact
+  // Action: Cancel an entire receiving invoice with ZERO stock impact (Atomic against concurrent approval)
   const handleCancelInvoice = async (invoiceId: string) => {
-    if (!currentUser) return;
+    if (!currentUser) throw new Error("No authenticated user session.");
     const now = new Date().toISOString();
     const invoiceRef = doc(db, "invoices", invoiceId);
-    const invoiceSnap = await getDoc(invoiceRef);
-    if (!invoiceSnap.exists()) return;
-    const data = invoiceSnap.data() as ReceivingInvoice;
-    if (data.status === "approved") {
-      throw new Error("Cannot cancel an already approved invoice.");
-    }
-    await updateDoc(invoiceRef, {
-      status: "cancelled",
-      cancelledAt: now,
-      cancelledBy: currentUser.fullName
+    await runTransaction(db, async (transaction) => {
+      const invoiceSnap = await transaction.get(invoiceRef);
+      if (!invoiceSnap.exists()) return;
+      const data = invoiceSnap.data() as ReceivingInvoice;
+      if (data.status === "approved") {
+        throw new Error("Cannot cancel an already approved invoice.");
+      }
+      if (data.status === "cancelled") {
+        return;
+      }
+      transaction.update(invoiceRef, {
+        status: "cancelled",
+        cancelledAt: now,
+        cancelledBy: currentUser.fullName
+      });
     });
   };
 
-  // Action: Delete a single receiving invoice or return record permanently
-  // Action: Delete a single receiving invoice or return record permanently
+  // Helper: commit Firestore document deletions in safe chunks (<= 400 per batch)
+  const commitChunkedDeletes = async (refs: ReturnType<typeof doc>[]) => {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < refs.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      refs.slice(i, i + CHUNK_SIZE).forEach((ref) => batch.delete(ref));
+      await batch.commit();
+    }
+  };
+
+  // Action: Delete a single receiving invoice or return record permanently (Exact-match only, role-protected)
   const handleDeleteInvoice = async (invoiceId: string, invoiceNumber?: string) => {
+    assertManagerOrAdminAction("INVOICE_DELETION", currentUser?.role, currentUser?.fullName);
     const invNum = (invoiceNumber || "").trim().toUpperCase();
     const cleanId = (invoiceId || "").trim();
+    if (!cleanId && !invNum) {
+      throw new Error("A valid invoice ID or invoice number is required for deletion.");
+    }
 
-    // 1. Immediately & optimistically remove from App React state
+    // 1. Collect exact matching documents across Firestore collections BEFORE touching local state
+    const refsToDelete = new Map<string, ReturnType<typeof doc>>();
+
+    if (cleanId && !cleanId.startsWith("deliv-inv-") && !cleanId.startsWith("deliv-zdf-")) {
+      const exactInvRef = doc(db, "invoices", cleanId);
+      const exactSnap = await getDoc(exactInvRef);
+      if (exactSnap.exists()) {
+        refsToDelete.set(`invoices/${cleanId}`, exactInvRef);
+      }
+    }
+
+    if (cleanId.startsWith("deliv-inv-") || cleanId.startsWith("deliv-zdf-")) {
+      const delivId = cleanId.replace(/^deliv-(?:inv|zdf)-/, "");
+      if (delivId) {
+        const exactDelivRef = doc(db, "deliveries", delivId);
+        const delivSnap = await getDoc(exactDelivRef);
+        if (delivSnap.exists()) {
+          refsToDelete.set(`deliveries/${delivId}`, exactDelivRef);
+        }
+      }
+    }
+
+    if (invNum) {
+      const [invSnap, delivSnap, boxSnap] = await Promise.all([
+        getDocs(collection(db, "invoices")),
+        getDocs(collection(db, "deliveries")),
+        getDocs(collection(db, "boxes"))
+      ]);
+
+      invSnap.forEach((d) => {
+        const docNum = String(d.data().invoiceNumber || "").trim().toUpperCase();
+        if (docNum === invNum || (cleanId && d.id === cleanId)) {
+          refsToDelete.set(`invoices/${d.id}`, d.ref);
+        }
+      });
+
+      delivSnap.forEach((d) => {
+        const docNum = String(d.data().invoiceNumber || "").trim().toUpperCase();
+        if (docNum === invNum) {
+          refsToDelete.set(`deliveries/${d.id}`, d.ref);
+        }
+      });
+
+      boxSnap.forEach((d) => {
+        const docNum = String(d.data().invoiceNumber || "").trim().toUpperCase();
+        if (docNum === invNum) {
+          refsToDelete.set(`boxes/${d.id}`, d.ref);
+        }
+      });
+    }
+
+    // 2. Commit deletions to Firestore first (propagate any failure instead of silently faking success)
+    if (refsToDelete.size > 0) {
+      await commitChunkedDeletes(Array.from(refsToDelete.values()));
+    }
+
+    // 3. Only update local React state and tombstone cache AFTER Firestore deletion succeeds
     setInvoices(prev => prev.filter(i => {
       const matchId = cleanId && i.id.toUpperCase() === cleanId.toUpperCase();
       const matchNum = invNum && (i.invoiceNumber || "").trim().toUpperCase() === invNum;
@@ -783,7 +1047,8 @@ export default function App() {
     }));
 
     setDeliveries(prev => prev.filter(d => {
-      const matchId = cleanId && (d.id.toUpperCase() === cleanId.toUpperCase() || cleanId.toUpperCase().includes(d.id.toUpperCase()));
+      const normalizedDelivId = cleanId.replace(/^deliv-(?:inv|zdf)-/, "").toUpperCase();
+      const matchId = cleanId && (d.id.toUpperCase() === cleanId.toUpperCase() || d.id.toUpperCase() === normalizedDelivId);
       const matchNum = invNum && (d.invoiceNumber || "").trim().toUpperCase() === invNum;
       return !matchId && !matchNum;
     }));
@@ -793,7 +1058,6 @@ export default function App() {
       return !matchNum;
     }));
 
-    // 2. Persistently record deleted keys in localStorage so synthetic or offline records never resurrect
     try {
       const stored = localStorage.getItem("epp_deleted_invoice_keys");
       const keySet = new Set<string>(stored ? JSON.parse(stored) : []);
@@ -801,106 +1065,33 @@ export default function App() {
       if (invNum) keySet.add(invNum);
       localStorage.setItem("epp_deleted_invoice_keys", JSON.stringify(Array.from(keySet)));
     } catch (e) {}
-
-    // 3. Graceful database cleanup across Firestore collections without blocking or throwing
-    try {
-      // Direct delete from invoices
-      if (cleanId) {
-        try {
-          await deleteDoc(doc(db, "invoices", cleanId));
-        } catch (e) {
-          console.info("Notice deleting invoice doc:", e);
-        }
-      }
-
-      // Direct delete from deliveries if delivery-based return
-      if (cleanId.startsWith("deliv-inv-") || cleanId.startsWith("deliv-zdf-")) {
-        const delivId = cleanId.replace("deliv-inv-", "").replace("deliv-zdf-", "");
-        try {
-          await deleteDoc(doc(db, "deliveries", delivId));
-        } catch (e) {
-          console.info("Notice deleting delivery doc:", e);
-        }
-      }
-
-      // Cleanup matching documents by invoiceNumber across invoices, deliveries, and boxes
-      if (invNum) {
-        try {
-          const invSnap = await getDocs(collection(db, "invoices"));
-          const batchInv = writeBatch(db);
-          let invCount = 0;
-          invSnap.forEach((d) => {
-            const data = d.data();
-            const docNum = String(data.invoiceNumber || "").trim().toUpperCase();
-            if (docNum === invNum || d.id.toUpperCase().includes(invNum)) {
-              batchInv.delete(d.ref);
-              invCount++;
-            }
-          });
-          if (invCount > 0) {
-            await batchInv.commit();
-          }
-        } catch (e) {
-          console.info("Notice cleaning invoices batch:", e);
-        }
-
-        try {
-          const delivSnap = await getDocs(collection(db, "deliveries"));
-          const batchDeliv = writeBatch(db);
-          let delivCount = 0;
-          delivSnap.forEach((d) => {
-            const data = d.data();
-            const docNum = String(data.invoiceNumber || "").trim().toUpperCase();
-            if (docNum === invNum || d.id.toUpperCase().includes(invNum)) {
-              batchDeliv.delete(d.ref);
-              delivCount++;
-            }
-          });
-          if (delivCount > 0) {
-            await batchDeliv.commit();
-          }
-        } catch (e) {
-          console.info("Notice cleaning deliveries batch:", e);
-        }
-
-        try {
-          const boxSnap = await getDocs(collection(db, "boxes"));
-          const batchBox = writeBatch(db);
-          let boxCount = 0;
-          boxSnap.forEach((d) => {
-            const bData = d.data();
-            const docNum = String(bData.invoiceNumber || "").trim().toUpperCase();
-            if (docNum === invNum) {
-              batchBox.delete(d.ref);
-              boxCount++;
-            }
-          });
-          if (boxCount > 0) {
-            await batchBox.commit();
-          }
-        } catch (e) {
-          console.info("Notice cleaning boxes batch:", e);
-        }
-      }
-    } catch (err) {
-      console.warn("Background deletion sync notice:", err);
-    }
   };
 
-  // Action: Modify an existing invoice with automatic Stock 1 reconciliation for approved invoices (Protected)
-  const handleUpdateInvoice = async (updatedInvoice: ReceivingInvoice, previousInvoice?: ReceivingInvoice) => {
+  // Action: Modify an existing invoice with atomic Stock 1 reconciliation and idempotent audit trail (Protected)
+  const handleUpdateInvoice = async (
+    updatedInvoice: ReceivingInvoice,
+    previousInvoice?: ReceivingInvoice,
+    options?: { reason?: string; editRequestId?: string }
+  ) => {
     if (!currentUser) throw new Error("No authenticated user session.");
-    await executeProtectedUpdateInvoice(updatedInvoice, previousInvoice, currentUser.fullName);
+    return await executeProtectedUpdateInvoice(
+      updatedInvoice,
+      previousInvoice,
+      currentUser.fullName,
+      {
+        reason: options?.reason,
+        editRequestId: options?.editRequestId,
+        actingUser: currentUser
+      }
+    );
   };
 
-  // Action: Clear all invoices from the register
+  // Action: Clear all invoices from the register (Manager/Admin only, chunked batch)
   const handleClearAllInvoices = async () => {
-    if (!currentUser) return;
+    assertManagerOrAdminAction("INVOICE_CLEAR_ALL", currentUser?.role, currentUser?.fullName);
     try {
       const snap = await getDocs(collection(db, "invoices"));
-      const batch = writeBatch(db);
-      snap.forEach(d => batch.delete(d.ref));
-      await batch.commit();
+      await commitChunkedDeletes(snap.docs.map(d => d.ref));
     } catch (err) {
       console.error("Failed to clear invoices:", err);
       throw err;
@@ -912,27 +1103,40 @@ export default function App() {
     await executeProtectedAdjustment(adjustmentData, currentUser?.fullName || adjustmentData.operatorName || "Operator");
   };
 
-  // Action: Supervisor approves count adjustment
-  // Crucial logic: Marks as approved and UPDATES the physical expectedQty of the carton!
+  // Action: Supervisor approves count adjustment atomically
+  // Crucial logic: Marks as approved and UPDATES the physical expectedQty of the carton if it exists!
   const handleApproveAdjustment = async (adjustmentId: string) => {
-    if (!currentUser) return;
+    if (!currentUser) throw new Error("No authenticated user session.");
     assertManagerOrAdminAction("ADJUSTMENT_APPROVAL", currentUser.role, currentUser.fullName);
-    const adj = adjustments.find(a => a.id === adjustmentId);
-    if (!adj) return;
 
-    // 1. Update adjustment state in Firestore
+    const now = new Date().toISOString();
     const adjRef = doc(db, "adjustments", adjustmentId);
-    await updateDoc(adjRef, {
-      status: "approved",
-      validatedBy: currentUser.fullName,
-      validatedAt: new Date().toISOString()
-    });
 
-    // 2. Adjust expected quantity in physical carton / box
-    const boxRef = doc(db, "boxes", adj.barcode);
-    await updateDoc(boxRef, {
-      expectedQty: adj.actualQty,
-      updatedAt: new Date().toISOString()
+    await runTransaction(db, async (transaction) => {
+      const adjSnap = await transaction.get(adjRef);
+      if (!adjSnap.exists()) {
+        throw new Error("Adjustment record not found.");
+      }
+      const adjData = adjSnap.data() as Adjustment;
+      if (adjData.status !== "pending") {
+        throw new Error(`Adjustment is already "${adjData.status}" and cannot be approved again.`);
+      }
+
+      const boxRef = adjData.barcode ? doc(db, "boxes", adjData.barcode) : null;
+      const boxSnap = boxRef ? await transaction.get(boxRef) : null;
+
+      transaction.update(adjRef, {
+        status: "approved",
+        validatedBy: currentUser.fullName,
+        validatedAt: now
+      });
+
+      if (boxRef && boxSnap && boxSnap.exists()) {
+        transaction.update(boxRef, {
+          expectedQty: adjData.actualQty,
+          updatedAt: now
+        });
+      }
     });
   };
 
@@ -995,6 +1199,7 @@ export default function App() {
 
   // Action: Admin registers a box
   const handleAddBox = async (boxData: Omit<Box, "createdAt" | "updatedAt">) => {
+    assertManagerOrAdminAction("BOX_CREATION", currentUser?.role, currentUser?.fullName);
     const newBox: Box = {
       ...boxData,
       createdAt: new Date().toISOString(),
@@ -1005,11 +1210,13 @@ export default function App() {
 
   // Action: Admin or Supervisor deletes a box (Protected)
   const handleDeleteBox = async (boxId: string) => {
+    assertManagerOrAdminAction("BOX_DELETION", currentUser?.role, currentUser?.fullName);
     await executeProtectedDeleteBox(boxId, currentUser?.fullName || "System");
   };
 
   // Action: Admin or Supervisor updates a box (Protected)
   const handleUpdateBox = async (boxId: string, updatedFields: Partial<Box>) => {
+    assertManagerOrAdminAction("BOX_UPDATE", currentUser?.role, currentUser?.fullName);
     await executeProtectedUpdateBox(boxId, updatedFields, currentUser?.fullName || "System");
   };
 
@@ -1075,30 +1282,52 @@ export default function App() {
     });
   };
 
-  // Action: Admin / Supervisor updates a reference directly (metadata, stock, or status)
+  // Action: Admin / Supervisor updates a reference directly (metadata, stock, or status) atomically
   const handleUpdateReference = async (refId: string, updatedFields: Partial<Reference>) => {
     assertManagerOrAdminAction("REFERENCE_UPDATE", currentUser?.role, currentUser?.fullName);
     const refRef = doc(db, "references", refId);
-    const refSnap = await getDoc(refRef);
-    if (refSnap.exists()) {
+
+    await runTransaction(db, async (transaction) => {
+      const refSnap = await transaction.get(refRef);
+      if (!refSnap.exists()) {
+        throw new Error(`Reference "${refId}" does not exist.`);
+      }
       const currentData = refSnap.data() as Reference;
       const timestamp = new Date().toISOString();
 
-      const s1 = updatedFields.stock1 !== undefined ? updatedFields.stock1 : (currentData.stock1 || 0);
-      const s2Dis = updatedFields.stock2Disassembly !== undefined 
-        ? updatedFields.stock2Disassembly 
+      const s1 = updatedFields.stock1 !== undefined ? Number(updatedFields.stock1) : (currentData.stock1 || 0);
+      const s2Dis = updatedFields.stock2Disassembly !== undefined
+        ? Number(updatedFields.stock2Disassembly)
         : (currentData.stock2Disassembly || 0);
+      const currentS2 = currentData.stock2 || 0;
+      const currentS2Norm =
+        typeof currentData.stock2Normal === "number" &&
+        currentData.stock2Normal + (currentData.stock2Disassembly || 0) === currentS2
+          ? currentData.stock2Normal
+          : currentS2 - (currentData.stock2Disassembly || 0);
       const s2Norm = updatedFields.stock2Normal !== undefined
-        ? updatedFields.stock2Normal
-        : (updatedFields.stock2 !== undefined 
-            ? Math.max(0, updatedFields.stock2 - s2Dis) 
-            : (currentData.stock2Normal !== undefined 
-                ? currentData.stock2Normal 
-                : Math.max(0, (currentData.stock2 || 0) - s2Dis)));
+        ? Number(updatedFields.stock2Normal)
+        : (updatedFields.stock2 !== undefined
+            ? Number(updatedFields.stock2) - s2Dis
+            : currentS2Norm);
       const s2 = updatedFields.stock2 !== undefined && updatedFields.stock2Normal === undefined && updatedFields.stock2Disassembly === undefined
-        ? updatedFields.stock2
+        ? Number(updatedFields.stock2)
         : (s2Norm + s2Dis);
-      const s3 = updatedFields.stock3 !== undefined ? updatedFields.stock3 : (currentData.stock3 || 0);
+      const s3 = updatedFields.stock3 !== undefined ? Number(updatedFields.stock3) : (currentData.stock3 || 0);
+
+      const fieldsToValidate: Array<[string, number, boolean]> = [
+        ["Stock 1", s1, updatedFields.stock1 !== undefined],
+        ["Normal S2", s2Norm, updatedFields.stock2Normal !== undefined || updatedFields.stock2 !== undefined],
+        ["Unwrapped S2", s2Dis, updatedFields.stock2Disassembly !== undefined],
+        ["Stock 2", s2, updatedFields.stock2 !== undefined || updatedFields.stock2Normal !== undefined || updatedFields.stock2Disassembly !== undefined],
+        ["Stock 3", s3, updatedFields.stock3 !== undefined]
+      ];
+      for (const [label, val, wasModified] of fieldsToValidate) {
+        if (!Number.isFinite(val) || (wasModified && val < 0)) {
+          throw new Error(`${label} must be a valid non-negative number.`);
+        }
+      }
+
       const newTotal = s1 + s2 + s3;
 
       const isStockChange =
@@ -1115,15 +1344,15 @@ export default function App() {
 
       if (isStatusChange) {
         movementType = updatedFields.active ? "REFERENCE_ACTIVATED" : "REFERENCE_DEACTIVATED";
-        notes = updatedFields.active 
-          ? `Activated reference ${currentData.code}` 
+        notes = updatedFields.active
+          ? `Activated reference ${currentData.code}`
           : `Deactivated reference ${currentData.code} (all linked production, invoices, and audit history safely preserved)`;
       } else if (isStockChange) {
         movementType = "STOCK ADJUSTMENT";
-        notes = `Direct reference stock update for ${currentData.code}: S1=${s1}, S2=${s2} (Normal=${s2Norm}, Dis=${s2Dis}), S3=${s3}`;
+        notes = `Direct reference stock update for ${currentData.code}: S1=${s1}, S2=${s2} (Normal S2=${s2Norm}, Unwrapped S2=${s2Dis}), S3=${s3}`;
       }
 
-      const updatePayload: Record<string, any> = {
+      const updatePayload: Record<string, any> = cleanUndefined({
         ...updatedFields,
         stock1: s1,
         stock2: s2,
@@ -1134,12 +1363,12 @@ export default function App() {
         lastUpdate: timestamp,
         updatedAt: timestamp,
         updatedBy: currentUser?.fullName || "System"
-      };
+      });
 
-      await updateDoc(refRef, updatePayload);
+      transaction.update(refRef, updatePayload);
 
       const transId = `trans-updref-${Date.now()}`;
-      await setDoc(doc(db, "transactions", transId), {
+      transaction.set(doc(db, "transactions", transId), {
         id: transId,
         reference: currentData.code || refId,
         movementType,
@@ -1149,50 +1378,77 @@ export default function App() {
         timestamp,
         notes
       });
-    }
-  };
-
-  // Action: Admin or Supervisor permanently deletes an UNUSED reference (with safety verification)
-  const handleDeleteReference = async (refId: string, refCode: string) => {
-    assertManagerOrAdminAction("REFERENCE_DELETION", currentUser?.role, currentUser?.fullName);
-    const codeUpper = refCode.toUpperCase();
-    await deleteDoc(doc(db, "references", refId));
-
-    // Audit log entry
-    const timestamp = new Date().toISOString();
-    const transId = `trans-delref-${Date.now()}`;
-    await setDoc(doc(db, "transactions", transId), {
-      id: transId,
-      reference: codeUpper,
-      movementType: "REFERENCE_DELETED",
-      stock: "Reference Master",
-      quantity: 0,
-      operatorName: currentUser?.fullName || "System",
-      timestamp,
-      notes: `Permanently deleted unused reference catalog item ${codeUpper}`
     });
   };
 
-  // Action: Admin adds a user profile
-  const handleAddUser = async (userData: User) => {
-    assertCanManageUser(currentUser, userData.id, userData);
-    await setDoc(doc(db, "users", userData.id), userData);
+  // Action: Admin or Supervisor permanently deletes an UNUSED reference (with atomic zero-stock verification)
+  const handleDeleteReference = async (refId: string, refCode: string) => {
+    assertManagerOrAdminAction("REFERENCE_DELETION", currentUser?.role, currentUser?.fullName);
+    const codeUpper = refCode.toUpperCase();
+    const refRef = doc(db, "references", refId);
+
+    await runTransaction(db, async (transaction) => {
+      const refSnap = await transaction.get(refRef);
+      if (!refSnap.exists()) {
+        throw new Error(`Reference "${codeUpper}" was not found.`);
+      }
+      const data = refSnap.data() as Reference;
+      if ((data.stock1 || 0) !== 0 || (data.stock2 || 0) !== 0 || (data.stock3 || 0) !== 0) {
+        throw new Error(
+          `Cannot delete reference "${codeUpper}" while stock balances are non-zero (S1=${data.stock1 || 0}, S2=${data.stock2 || 0}, S3=${data.stock3 || 0}). Deactivate it instead.`
+        );
+      }
+
+      transaction.delete(refRef);
+
+      const timestamp = new Date().toISOString();
+      const transId = `trans-delref-${Date.now()}`;
+      transaction.set(doc(db, "transactions", transId), {
+        id: transId,
+        reference: codeUpper,
+        movementType: "REFERENCE_DELETED",
+        stock: "Reference Master",
+        quantity: 0,
+        operatorName: currentUser?.fullName || "System",
+        timestamp,
+        notes: `Permanently deleted unused reference catalog item ${codeUpper}`
+      });
+    });
   };
 
-  // Action: Admin updates a user profile (Name, PIN / Password, Role, Username)
+  // Action: Admin adds a user profile via server-verified Admin SDK API (hashes PIN server-side)
+  const handleAddUser = async (userData: User) => {
+    assertCanManageUser(currentUser, userData.id, userData);
+    if (!userData.pin) {
+      throw new Error("A 4-digit PIN is required to create a user account.");
+    }
+    await apiCreateUser({
+      id: userData.id,
+      username: userData.username,
+      fullName: userData.fullName,
+      role: userData.role,
+      pin: userData.pin
+    });
+  };
+
+  // Action: Admin updates a user profile via server-verified Admin SDK API
   const handleUpdateUser = async (userId: string, updatedFields: Partial<User>) => {
     assertCanManageUser(currentUser, userId, updatedFields);
-    const userRef = doc(db, "users", userId);
-    await updateDoc(userRef, updatedFields);
+    const updatedProfile = await apiUpdateUser(userId, {
+      username: updatedFields.username,
+      fullName: updatedFields.fullName,
+      role: updatedFields.role,
+      pin: updatedFields.pin
+    });
     if (currentUser && currentUser.id === userId) {
-      setCurrentUser(prev => prev ? { ...prev, ...updatedFields } : null);
+      setCurrentUser(updatedProfile);
     }
   };
 
-  // Action: Admin deletes a user profile
+  // Action: Admin deletes a user profile via server-verified Admin SDK API
   const handleDeleteUser = async (userId: string) => {
     assertCanManageUser(currentUser, userId);
-    await deleteDoc(doc(db, "users", userId));
+    await apiDeleteUser(userId);
   };
 
   // Action: Clean/Reset Database
@@ -1201,16 +1457,18 @@ export default function App() {
     await resetDatabaseToPristineState();
   };
 
-  // Action: Audit & Repair Database Integrity for Enterprise Readiness
+  // Action: Audit & Repair Database Integrity for Enterprise Readiness (Chunked <= 400 ops per batch)
   const handleAuditDatabase = async (): Promise<{ repairedRefs: number; repairedUsers: number }> => {
     assertManagerOrAdminAction("DATABASE_AUDIT", currentUser?.role, currentUser?.fullName);
     let repairedRefs = 0;
-    let repairedUsers = 0;
+    const repairedUsers = 0;
 
     const refsSnap = await getDocs(collection(db, "references"));
-    const usersSnap = await getDocs(collection(db, "users"));
 
-    const batch = writeBatch(db);
+    const pendingOps: Array<
+      | { type: "set"; ref: ReturnType<typeof doc>; data: Record<string, any> }
+      | { type: "delete"; ref: ReturnType<typeof doc> }
+    > = [];
 
     // 1. Audit & Fix References (Authoritative stock1, stock2, stock3 preserved)
     refsSnap.forEach((d) => {
@@ -1218,7 +1476,8 @@ export default function App() {
       const s1 = typeof data.stock1 === "number" ? data.stock1 : 0;
       const s2 = typeof data.stock2 === "number" ? data.stock2 : 0;
       const s3 = typeof data.stock3 === "number" ? data.stock3 : 0;
-
+      const s2Dis = typeof data.stock2Disassembly === "number" ? data.stock2Disassembly : 0;
+      const expectedS2Norm = s2 - s2Dis;
       const expectedTotal = s1 + s2 + s3;
 
       let needsFix = false;
@@ -1227,6 +1486,11 @@ export default function App() {
       if (typeof data.stock1 !== "number") { patch.stock1 = s1; needsFix = true; }
       if (typeof data.stock2 !== "number") { patch.stock2 = s2; needsFix = true; }
       if (typeof data.stock3 !== "number") { patch.stock3 = s3; needsFix = true; }
+      if (typeof data.stock2Disassembly !== "number") { patch.stock2Disassembly = s2Dis; needsFix = true; }
+      if (typeof data.stock2Normal !== "number" || data.stock2Normal + s2Dis !== s2) {
+        patch.stock2Normal = expectedS2Norm;
+        needsFix = true;
+      }
       if (data.currentStock !== expectedTotal) { patch.currentStock = expectedTotal; needsFix = true; }
       if (!data.code) { patch.code = d.id; needsFix = true; }
       if (!data.description) { patch.description = `Malla Reference ${d.id}`; needsFix = true; }
@@ -1234,52 +1498,42 @@ export default function App() {
       if (!data.lastUpdate) { patch.lastUpdate = new Date().toISOString(); needsFix = true; }
 
       if (needsFix) {
-        batch.set(doc(db, "references", d.id), patch, { merge: true });
+        pendingOps.push({ type: "set", ref: doc(db, "references", d.id), data: patch });
         repairedRefs++;
       }
     });
 
-    // 2. Audit & Fix Users
-    usersSnap.forEach((u) => {
-      if (u.id === "user_soukaina" || u.data()?.username === "soukaina") {
-        batch.delete(doc(db, "users", u.id));
-        repairedUsers++;
-        return;
+    // 2. User profiles & PIN credentials are managed strictly server-side (zero client writes to `users`)
+
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < pendingOps.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      for (const op of pendingOps.slice(i, i + CHUNK_SIZE)) {
+        if (op.type === "delete") {
+          batch.delete(op.ref);
+        } else {
+          batch.set(op.ref, op.data, { merge: true });
+        }
       }
-      const data = u.data();
-      let needsFix = false;
-      const patch: any = {};
-
-      const cleanUsername = data.username ? String(data.username).trim().toLowerCase() : "";
-      if (cleanUsername && data.username !== cleanUsername) { patch.username = cleanUsername; needsFix = true; }
-      if (!data.role || !["operator", "supervisor", "admin"].includes(data.role)) { patch.role = "operator"; needsFix = true; }
-      if (!data.pin) { patch.pin = "1234"; needsFix = true; }
-      if (!data.fullName) { patch.fullName = data.username || "User Profile"; needsFix = true; }
-
-      if (needsFix) {
-        batch.set(doc(db, "users", u.id), patch, { merge: true });
-        repairedUsers++;
-      }
-    });
-
-    if (repairedRefs > 0 || repairedUsers > 0) {
       await batch.commit();
     }
 
     return { repairedRefs, repairedUsers };
   };
 
-  // Change active profile/Logout
-  const handleLogout = () => {
+  // Change active profile/Logout (revokes Firebase refresh tokens server-side & signs out Firebase Auth)
+  const handleLogout = async () => {
+    unsubscribeAllSecondary();
+    clearAllStockCaches();
+    await signOutVerifiedSession();
     setCurrentUser(null);
     setActiveTab("dashboard");
     setActiveModule(null);
-    sessionStorage.removeItem("epp_current_user");
     sessionStorage.removeItem("epp_active_tab");
     sessionStorage.removeItem("epp_active_module");
   };
 
-  if (loading) {
+  if (!authInitialized || loading) {
     return (
       <div 
         onClick={() => setLoading(false)}
@@ -1332,7 +1586,14 @@ export default function App() {
         onSelectModule={(mod) => {
           setActiveModule(mod);
           if (mod === "meshes" && currentUser.role === "operator") {
-            setActiveTab("operator");
+            navigateTab("operator");
+          }
+        }}
+        onPrefetchModule={(mod) => {
+          if (mod === "bezel") {
+            prefetchTab("bezel");
+          } else {
+            prefetchTab(currentUser.role === "operator" ? "operator" : activeTab || "dashboard");
           }
         }}
         onLogout={handleLogout}
@@ -1343,14 +1604,22 @@ export default function App() {
   // BEZEL module entry point
   if (activeModule === "bezel") {
     return (
-      <BezelWorkspace
-        currentUser={currentUser}
-        onBackToModules={() => {
-          setActiveModule(null);
-          sessionStorage.removeItem("epp_active_module");
-        }}
-        onLogout={handleLogout}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#f1f5f9] flex items-center justify-center p-6">
+            <WorkspaceSkeleton />
+          </div>
+        }
+      >
+        <BezelWorkspace
+          currentUser={currentUser}
+          onBackToModules={() => {
+            setActiveModule(null);
+            sessionStorage.removeItem("epp_active_module");
+          }}
+          onLogout={handleLogout}
+        />
+      </Suspense>
     );
   }
 
@@ -1398,7 +1667,9 @@ export default function App() {
             {/* Dashboard Tab */}
             {currentUser.role !== "operator" && (
               <button
-                onClick={() => setActiveTab("dashboard")}
+                onClick={() => navigateTab("dashboard")}
+                onMouseEnter={() => prefetchTab("dashboard")}
+                onFocus={() => prefetchTab("dashboard")}
                 id="nav-tab-dashboard"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "dashboard"
@@ -1415,7 +1686,9 @@ export default function App() {
 
             {/* Stock Tab */}
             <button
-              onClick={() => setActiveTab("stock")}
+              onClick={() => navigateTab("stock")}
+              onMouseEnter={() => prefetchTab("stock")}
+              onFocus={() => prefetchTab("stock")}
               id="nav-tab-stock"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "stock"
@@ -1433,6 +1706,8 @@ export default function App() {
             {(currentUser.role === "supervisor" || currentUser.role === "admin") && (
               <button
                 onClick={() => handleOpenStockInventory()}
+                onMouseEnter={() => prefetchTab("stock-inventory")}
+                onFocus={() => prefetchTab("stock-inventory")}
                 id="nav-tab-stock-inventory"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "stock-inventory"
@@ -1449,7 +1724,9 @@ export default function App() {
 
             {/* Invoices Tab */}
             <button
-              onClick={() => setActiveTab("invoices")}
+              onClick={() => navigateTab("invoices")}
+              onMouseEnter={() => prefetchTab("invoices")}
+              onFocus={() => prefetchTab("invoices")}
               id="nav-tab-invoices"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "invoices"
@@ -1466,7 +1743,9 @@ export default function App() {
             {/* Manager Verification & Stock 1 Audit Reports Tab */}
             {(currentUser.role === "admin" || currentUser.role === "supervisor") && (
               <button
-                onClick={() => setActiveTab("verification-report")}
+                onClick={() => navigateTab("verification-report")}
+                onMouseEnter={() => prefetchTab("verification-report")}
+                onFocus={() => prefetchTab("verification-report")}
                 id="nav-tab-verification-report"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center justify-between gap-2 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "verification-report"
@@ -1490,7 +1769,9 @@ export default function App() {
 
             {/* Deliveries Tab */}
             <button
-              onClick={() => setActiveTab("deliveries")}
+              onClick={() => navigateTab("deliveries")}
+              onMouseEnter={() => prefetchTab("deliveries")}
+              onFocus={() => prefetchTab("deliveries")}
               id="nav-tab-deliveries"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "deliveries"
@@ -1506,7 +1787,9 @@ export default function App() {
 
             {/* Invoice Directory / Archive Tab */}
             <button
-              onClick={() => setActiveTab("invoice-archive")}
+              onClick={() => navigateTab("invoice-archive")}
+              onMouseEnter={() => prefetchTab("invoice-archive")}
+              onFocus={() => prefetchTab("invoice-archive")}
               id="nav-tab-invoice-archive"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "invoice-archive"
@@ -1522,7 +1805,9 @@ export default function App() {
 
             {/* Production Tab */}
             <button
-              onClick={() => setActiveTab("production")}
+              onClick={() => navigateTab("production")}
+              onMouseEnter={() => prefetchTab("production")}
+              onFocus={() => prefetchTab("production")}
               id="nav-tab-production"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "production"
@@ -1536,7 +1821,9 @@ export default function App() {
 
             {/* Daily Production Tab */}
             <button
-              onClick={() => setActiveTab("daily-production-demo")}
+              onClick={() => navigateTab("daily-production-demo")}
+              onMouseEnter={() => prefetchTab("daily-production-demo")}
+              onFocus={() => prefetchTab("daily-production-demo")}
               id="nav-tab-daily-production-demo"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "daily-production-demo"
@@ -1548,9 +1835,11 @@ export default function App() {
               <span>Daily Production</span>
             </button>
 
-            {/* Desassemblage Tab */}
+            {/* Unwrapped S2 Tab */}
             <button
-              onClick={() => setActiveTab("desassemblage")}
+              onClick={() => navigateTab("desassemblage")}
+              onMouseEnter={() => prefetchTab("desassemblage")}
+              onFocus={() => prefetchTab("desassemblage")}
               id="nav-tab-desassemblage"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "desassemblage"
@@ -1559,12 +1848,14 @@ export default function App() {
               }`}
             >
               <Hammer className="w-4 h-4 shrink-0 text-purple-400" />
-              <span>Désassemblage</span>
+              <span>Unwrapped S2</span>
             </button>
 
             {/* SCRAP Tab */}
             <button
-              onClick={() => setActiveTab("scrap")}
+              onClick={() => navigateTab("scrap")}
+              onMouseEnter={() => prefetchTab("scrap")}
+              onFocus={() => prefetchTab("scrap")}
               id="nav-tab-scrap"
               className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                 activeTab === "scrap"
@@ -1581,7 +1872,9 @@ export default function App() {
             {/* Manage References Tab (Supervisor & Admin ONLY) */}
             {(currentUser.role === "supervisor" || currentUser.role === "admin") && (
               <button
-                onClick={() => setActiveTab("manage-references")}
+                onClick={() => navigateTab("manage-references")}
+                onMouseEnter={() => prefetchTab("manage-references")}
+                onFocus={() => prefetchTab("manage-references")}
                 id="nav-tab-manage-references"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "manage-references"
@@ -1599,7 +1892,9 @@ export default function App() {
             {/* Operator Tab */}
             {currentUser.role !== "admin" && (
               <button
-                onClick={() => setActiveTab("operator")}
+                onClick={() => navigateTab("operator")}
+                onMouseEnter={() => prefetchTab("operator")}
+                onFocus={() => prefetchTab("operator")}
                 id="nav-tab-operator"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "operator"
@@ -1617,7 +1912,9 @@ export default function App() {
             {/* PEGADAS Tab (Operator / Supervisor / Admin) */}
             {currentUser.role !== "admin" && (
               <button
-                onClick={() => setActiveTab("pegadas")}
+                onClick={() => navigateTab("pegadas")}
+                onMouseEnter={() => prefetchTab("pegadas")}
+                onFocus={() => prefetchTab("pegadas")}
                 id="nav-tab-pegadas"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "pegadas"
@@ -1635,7 +1932,9 @@ export default function App() {
             {/* Records Tab (Hidden from Manager portal) */}
             {currentUser.role !== "admin" && (
               <button
-                onClick={() => setActiveTab("records")}
+                onClick={() => navigateTab("records")}
+                onMouseEnter={() => prefetchTab("records")}
+                onFocus={() => prefetchTab("records")}
                 id="nav-tab-records"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "records"
@@ -1653,7 +1952,9 @@ export default function App() {
             {/* Supervisor Tab */}
             {(currentUser.role === "supervisor" || currentUser.role === "admin") && (
               <button
-                onClick={() => setActiveTab("supervisor")}
+                onClick={() => navigateTab("supervisor")}
+                onMouseEnter={() => prefetchTab("supervisor")}
+                onFocus={() => prefetchTab("supervisor")}
                 id="nav-tab-supervisor"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "supervisor"
@@ -1671,7 +1972,9 @@ export default function App() {
             {/* Admin Tab */}
             {currentUser.role === "admin" && (
               <button
-                onClick={() => setActiveTab("admin")}
+                onClick={() => navigateTab("admin")}
+                onMouseEnter={() => prefetchTab("admin")}
+                onFocus={() => prefetchTab("admin")}
                 id="nav-tab-admin"
                 className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
                   activeTab === "admin"
@@ -1744,7 +2047,7 @@ export default function App() {
               {activeTab === "deliveries" && "Customer Deliveries & Dispatches"}
               {activeTab === "production" && "Daily Production Consumption"}
               {activeTab === "daily-production-demo" && "Daily Production — Sheets Intake & Stock 3 Validation"}
-              {activeTab === "desassemblage" && "Désassemblage — S3 → S2 Disassembly & Recovery"}
+              {activeTab === "desassemblage" && "Unwrapped S2 — S3 → Unwrapped S2 Return & Recovery"}
               {activeTab === "scrap" && "SCRAP & NOK Mesh Management"}
               {activeTab === "manage-references" && "Manage References Catalog"}
               {activeTab === "operator" && "Inventory Count Workspace"}
@@ -1797,15 +2100,17 @@ export default function App() {
 
         {/* Content Container */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
-          <AnimatePresence mode="wait">
+          {references.length === 0 && !referencesSynced ? (
+            <WorkspaceSkeleton />
+          ) : (
             <motion.div
               key={activeTab}
-              initial={{ opacity: 0, y: 10 }}
+              initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.2 }}
+              transition={{ duration: 0.12, ease: "easeOut" }}
               className="max-w-7xl mx-auto"
             >
+              <Suspense fallback={<WorkspaceSkeleton />}>
               {activeTab === "dashboard" && (
                 <DashboardOverview 
                   boxes={boxes} 
@@ -2031,8 +2336,9 @@ export default function App() {
               )}
 
               {activeTab === "admin" && (
-                <AdminWorkspace 
-                  users={users} 
+                <AdminWorkspace
+                  users={users}
+                  currentUser={currentUser}
                   onAddUser={handleAddUser}
                   onUpdateUser={handleUpdateUser}
                   onDeleteUser={handleDeleteUser}
@@ -2041,8 +2347,9 @@ export default function App() {
                   onClearInvoices={handleClearAllInvoices}
                 />
               )}
+              </Suspense>
             </motion.div>
-          </AnimatePresence>
+          )}
         </main>
 
       </div>

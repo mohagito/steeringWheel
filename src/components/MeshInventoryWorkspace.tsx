@@ -133,7 +133,7 @@ export default function MeshInventoryWorkspace({
         }
       }
 
-      // Stock 2 Disassembled
+      // Unwrapped S2
       if (state.stock2Disassembly !== undefined && state.stock2Disassembly !== "") {
         const physical = parseInt(state.stock2Disassembly, 10);
         const system = ref.stock2Disassembly || 0;
@@ -141,7 +141,7 @@ export default function MeshInventoryWorkspace({
         if (diff !== 0) {
           list.push({
             reference: ref.code,
-            stockType: "STOCK 2 DISASSEMBLY",
+            stockType: "STOCK 2 UNWRAPPED",
             previousSystemQuantity: system,
             physicalQuantity: physical,
             difference: diff
@@ -338,10 +338,10 @@ export default function MeshInventoryWorkspace({
                   <span className="text-blue-700 font-black">Stock 1 (Warehouse)</span>
                 </th>
                 <th className="py-3 px-3 text-center min-w-[155px] bg-amber-50/40 border-r border-amber-100">
-                  <span className="text-amber-700 font-black">Stock 2 Normal</span>
+                  <span className="text-amber-700 font-black">Normal S2</span>
                 </th>
                 <th className="py-3 px-3 text-center min-w-[155px] bg-purple-50/40 border-r border-purple-100">
-                  <span className="text-purple-700 font-black">Stock 2 Disassembled</span>
+                  <span className="text-purple-700 font-black">Unwrapped S2</span>
                 </th>
                 <th className="py-3 px-3 text-center min-w-[155px] bg-emerald-50/40 border-r border-emerald-100">
                   <span className="text-emerald-700 font-black">Stock 3 (Finished)</span>
@@ -599,15 +599,15 @@ export default function MeshInventoryWorkspace({
                                 ? "bg-blue-50 text-blue-700 border border-blue-200"
                                 : adj.stockType === "STOCK 2 NORMAL"
                                 ? "bg-amber-50 text-amber-800 border border-amber-200"
-                                : adj.stockType === "STOCK 2 DISASSEMBLY"
+                                : (adj.stockType === "STOCK 2 DISASSEMBLY" || adj.stockType === "STOCK 2 UNWRAPPED")
                                 ? "bg-purple-50 text-purple-800 border border-purple-200"
                                 : adj.stockType === "STOCK 3"
                                 ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
                                 : "bg-slate-100 text-slate-700"
                             }`}>
                               {adj.stockType === "STOCK 1" ? "Stock 1" :
-                               adj.stockType === "STOCK 2 NORMAL" ? "Stock 2 Normal" :
-                               adj.stockType === "STOCK 2 DISASSEMBLY" ? "Stock 2 Disassembled" :
+                               adj.stockType === "STOCK 2 NORMAL" ? "Normal S2" :
+                               (adj.stockType === "STOCK 2 DISASSEMBLY" || adj.stockType === "STOCK 2 UNWRAPPED") ? "Unwrapped S2" :
                                adj.stockType === "STOCK 3" ? "Stock 3" : adj.stockType}
                             </span>
                           </td>

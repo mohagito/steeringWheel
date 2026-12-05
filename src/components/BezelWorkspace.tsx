@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef, useTransition, lazy, Suspense } from "react";
 import {
   collection,
   onSnapshot
@@ -10,7 +10,7 @@ import {
   BezelInvoice,
   User
 } from "../types";
-import { normalizeDocTimestamps } from "../utils/timeUtils";
+import { compareTimestampsDesc, normalizeDocTimestamps } from "../utils/timeUtils";
 import {
   seedBezelReferencesIfEmpty
 } from "../services/bezelService";
@@ -27,14 +27,24 @@ import {
 import BezelMetrics from "./bezel/BezelMetrics";
 import BezelActionButtons, { BezelActiveModal } from "./bezel/BezelActionButtons";
 import BezelStockTable from "./bezel/BezelStockTable";
-import BezelHistoryTable from "./bezel/BezelHistoryTable";
-import BezelEvaluationView from "./bezel/BezelEvaluationView";
-import BezelOperationsModals from "./bezel/BezelOperationsModals";
 import BezelSidebar from "./bezel/BezelSidebar";
-import BezelInventoryWorkspace from "./bezel/BezelInventoryWorkspace";
-import BezelInvoicesWorkspace from "./bezel/BezelInvoicesWorkspace";
-import BezelDeliveriesWorkspace from "./bezel/BezelDeliveriesWorkspace";
-import BlueMaterialWorkspace from "./BlueMaterialWorkspace";
+
+const BezelHistoryTable = lazy(() => import("./bezel/BezelHistoryTable"));
+const BezelEvaluationView = lazy(() => import("./bezel/BezelEvaluationView"));
+const BezelOperationsModals = lazy(() => import("./bezel/BezelOperationsModals"));
+const BezelInventoryWorkspace = lazy(() => import("./bezel/BezelInventoryWorkspace"));
+const BezelInvoicesWorkspace = lazy(() => import("./bezel/BezelInvoicesWorkspace"));
+const BezelDeliveriesWorkspace = lazy(() => import("./bezel/BezelDeliveriesWorkspace"));
+const BlueMaterialWorkspace = lazy(() => import("./BlueMaterialWorkspace"));
+
+function BezelSubLoader() {
+  return (
+    <div className="py-8 space-y-4 animate-pulse">
+      <div className="h-20 rounded-xl bg-white border border-slate-200/80" />
+      <div className="h-64 rounded-xl bg-white border border-slate-200/80" />
+    </div>
+  );
+}
 
 interface BezelWorkspaceProps {
   currentUser: User;
@@ -42,15 +52,38 @@ interface BezelWorkspaceProps {
   onLogout: () => void;
 }
 
+const BEZEL_REFS_CACHE_KEY = "epp_snap_bezel_references_v1";
+
+function readCachedBezelReferences(): BezelReference[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(BEZEL_REFS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedBezelReferences(list: BezelReference[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(BEZEL_REFS_CACHE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export default function BezelWorkspace({
   currentUser,
   onBackToModules,
   onLogout
 }: BezelWorkspaceProps) {
-  const [references, setReferences] = useState<BezelReference[]>([]);
+  const [references, setReferences] = useState<BezelReference[]>(() => readCachedBezelReferences());
   const [operations, setOperations] = useState<BezelOperation[]>([]);
   const [invoices, setInvoices] = useState<BezelInvoice[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(() => readCachedBezelReferences().length === 0);
   const [activeSection, setActiveSection] = useState<string>("stock");
   const [activeTab, setActiveTab] = useState<"stock" | "evaluation" | "history">("stock");
   const [activeModal, setActiveModal] = useState<BezelActiveModal>(null);
@@ -67,26 +100,30 @@ export default function BezelWorkspace({
     }
   }, [isOperator, activeTab]);
 
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [, startSectionTransition] = useTransition();
+
   // Show Toast with auto-dismiss
-  const showToast = (message: string, type: "success" | "error" = "success") => {
+  const showToast = useCallback((message: string, type: "success" | "error" = "success") => {
     setToast({ message, type });
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
     }, 4500);
-  };
+  }, []);
 
-  // Real-time Firestore Subscriptions for Bezel
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Real-time Firestore Subscriptions for Bezel (References prioritized first)
   useEffect(() => {
     let isMounted = true;
+    let seedTriggered = false;
 
-    // Auto-seed if collection is completely empty
-    seedBezelReferencesIfEmpty().then((seeded) => {
-      if (seeded && isMounted) {
-        showToast("Initial Bezel references loaded into catalog.", "success");
-      }
-    });
-
-    // 1. Subscribe to bezel_references
+    // 1. Subscribe to bezel_references FIRST so stock renders immediately
     const unsubReferences = onSnapshot(
       collection(db, "bezel_references"),
       (snapshot) => {
@@ -100,6 +137,16 @@ export default function BezelWorkspace({
         refList.sort((a, b) => a.code.localeCompare(b.code));
         setReferences(refList);
         setIsLoading(false);
+        if (refList.length > 0) {
+          writeCachedBezelReferences(refList);
+        } else if (!snapshot.metadata.fromCache && !seedTriggered) {
+          seedTriggered = true;
+          seedBezelReferencesIfEmpty().then((seeded) => {
+            if (seeded && isMounted) {
+              showToast("Initial Bezel references loaded into catalog.", "success");
+            }
+          });
+        }
       },
       (error) => {
         console.error("Error subscribing to bezel_references:", error);
@@ -118,12 +165,8 @@ export default function BezelWorkspace({
             ...normalizeDocTimestamps(docSnap.data())
           } as BezelOperation);
         });
-        // Sort descending by timestamp / date
-        opList.sort((a, b) => {
-          const timeA = new Date(a.timestamp || 0).getTime();
-          const timeB = new Date(b.timestamp || 0).getTime();
-          return timeB - timeA;
-        });
+        // Sort descending by timestamp using cached parser
+        opList.sort((a, b) => compareTimestampsDesc(a.timestamp, b.timestamp));
         setOperations(opList);
       },
       (error) => {
@@ -142,11 +185,7 @@ export default function BezelWorkspace({
             ...normalizeDocTimestamps(docSnap.data())
           } as BezelInvoice);
         });
-        invList.sort((a, b) => {
-          const timeA = new Date(a.timestamp || a.date).getTime();
-          const timeB = new Date(b.timestamp || b.date).getTime();
-          return timeB - timeA;
-        });
+        invList.sort((a, b) => compareTimestampsDesc(a.timestamp || a.date, b.timestamp || b.date));
         setInvoices(invList);
       },
       (error) => {
@@ -162,17 +201,28 @@ export default function BezelWorkspace({
     };
   }, []);
 
-  // Compute live aggregates
-  const totalStock1 = references.reduce((sum, r) => sum + (r.stock1 || 0), 0);
-  const totalStock2 = references.reduce((sum, r) => sum + (r.stock2 || 0), 0);
-  const totalStock = totalStock1 + totalStock2;
+  // Compute live aggregates (memoized so tab/modal state changes never rescan references)
+  const { totalStock1, totalStock2, totalStock, lowStockRefs } = useMemo(() => {
+    let s1 = 0;
+    let s2 = 0;
+    const low: BezelReference[] = [];
+    for (let i = 0; i < references.length; i++) {
+      const r = references[i];
+      const r1 = r.stock1 || 0;
+      const r2 = r.stock2 || 0;
+      s1 += r1;
+      s2 += r2;
+      if (r1 < 20) low.push(r);
+    }
+    return { totalStock1: s1, totalStock2: s2, totalStock: s1 + s2, lowStockRefs: low };
+  }, [references]);
 
-  const handleOpenModal = (modal: BezelActiveModal, referenceCode?: string) => {
+  const handleOpenModal = useCallback((modal: BezelActiveModal, referenceCode?: string) => {
     setSelectedReferenceCode(referenceCode);
     setActiveModal(modal);
-  };
+  }, []);
 
-  const handleManualSeed = async () => {
+  const handleManualSeed = useCallback(async () => {
     setIsSeeding(true);
     try {
       await seedBezelReferencesIfEmpty();
@@ -182,21 +232,21 @@ export default function BezelWorkspace({
     } finally {
       setIsSeeding(false);
     }
-  };
+  }, [showToast]);
 
-  const handleSelectSection = (section: string) => {
-    if (section === "records") {
-      setActiveSection("stock");
-      setActiveTab("history");
-    } else if (section === "stock") {
-      setActiveSection("stock");
-      if (activeTab === "history") setActiveTab("stock");
-    } else {
-      setActiveSection(section);
-    }
-  };
-
-  const lowStockRefs = references.filter(r => (r.stock1 || 0) < 20);
+  const handleSelectSection = useCallback((section: string) => {
+    startSectionTransition(() => {
+      if (section === "records") {
+        setActiveSection("stock");
+        setActiveTab("history");
+      } else if (section === "stock") {
+        setActiveSection("stock");
+        setActiveTab((prev) => (prev === "history" ? "stock" : prev));
+      } else {
+        setActiveSection(section);
+      }
+    });
+  }, []);
 
   const getHeaderTitle = () => {
     switch (activeSection) {
@@ -311,141 +361,147 @@ export default function BezelWorkspace({
             </div>
           )}
 
-          {/* Section 1: DELIVERIES (SW -> S2) */}
-          {activeSection === "deliveries" ? (
-            <BezelDeliveriesWorkspace
-              invoices={invoices}
-              operations={operations}
-              references={references}
-              currentUser={currentUser}
-              onSuccess={(msg) => showToast(msg, "success")}
-              onError={(err) => showToast(err, "error")}
-            />
-          ) : activeSection === "invoices" ? (
-            <BezelInvoicesWorkspace
-              invoices={invoices}
-              references={references}
-              currentUser={currentUser}
-              onOpenNewTruckModal={() => handleOpenModal("new_truck")}
-              onSuccess={(msg) => showToast(msg, "success")}
-              onError={(err) => showToast(err, "error")}
-            />
-          ) : activeSection === "inventory" ? (
-            <BezelInventoryWorkspace
-              references={references}
-              currentUser={currentUser}
-              onSuccess={(msg) => showToast(msg, "success")}
-              onError={(err) => showToast(err, "error")}
-            />
-          ) : activeSection === "blue-material" ? (
-            <BlueMaterialWorkspace
-              currentUser={currentUser}
-            />
-          ) : (
-            /* Section 3: OPERATIONS & STOCK OVERVIEW */
-            <div className="space-y-6">
-              {/* 1. Live Aggregate Inventory Metrics */}
-              <BezelMetrics
+          <Suspense fallback={<BezelSubLoader />}>
+            {/* Section 1: DELIVERIES (SW -> S2) */}
+            {activeSection === "deliveries" ? (
+              <BezelDeliveriesWorkspace
+                invoices={invoices}
+                operations={operations}
                 references={references}
-                totalStock1={totalStock1}
-                totalStock2={totalStock2}
-                totalStock={totalStock}
-                userRole={currentUser.role}
-                onViewEvaluation={!isOperator ? () => setActiveTab("evaluation") : undefined}
+                currentUser={currentUser}
+                onSuccess={(msg) => showToast(msg, "success")}
+                onError={(err) => showToast(err, "error")}
               />
-
-              {/* 2. The 5 Main Operation Action Buttons */}
-              <BezelActionButtons
-                onOpenModal={handleOpenModal}
-                userRole={currentUser.role}
-                isSeeding={isSeeding}
-                onSeed={handleManualSeed}
-                hasReferences={references.length > 0}
+            ) : activeSection === "invoices" ? (
+              <BezelInvoicesWorkspace
+                invoices={invoices}
+                references={references}
+                currentUser={currentUser}
+                onOpenNewTruckModal={() => handleOpenModal("new_truck")}
+                onSuccess={(msg) => showToast(msg, "success")}
+                onError={(err) => showToast(err, "error")}
               />
+            ) : activeSection === "inventory" ? (
+              <BezelInventoryWorkspace
+                references={references}
+                currentUser={currentUser}
+                onSuccess={(msg) => showToast(msg, "success")}
+                onError={(err) => showToast(err, "error")}
+              />
+            ) : activeSection === "blue-material" ? (
+              <BlueMaterialWorkspace
+                currentUser={currentUser}
+              />
+            ) : (
+              /* Section 3: OPERATIONS & STOCK OVERVIEW */
+              <div className="space-y-6">
+                {/* 1. Live Aggregate Inventory Metrics */}
+                <BezelMetrics
+                  references={references}
+                  totalStock1={totalStock1}
+                  totalStock2={totalStock2}
+                  totalStock={totalStock}
+                  userRole={currentUser.role}
+                  onViewEvaluation={!isOperator ? () => setActiveTab("evaluation") : undefined}
+                />
 
-              {/* 3. Sub-Navigation Tabs */}
-              <div className="flex items-center gap-2 mb-4 border-b border-slate-200 pb-2">
-                <button
-                  onClick={() => setActiveTab("stock")}
-                  id="bezel-tab-stock"
-                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    activeTab === "stock"
-                      ? "bg-slate-900 text-white shadow-2xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                  }`}
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>Live Stock Overview ({references.length})</span>
-                </button>
+                {/* 2. The 5 Main Operation Action Buttons */}
+                <BezelActionButtons
+                  onOpenModal={handleOpenModal}
+                  userRole={currentUser.role}
+                  isSeeding={isSeeding}
+                  onSeed={handleManualSeed}
+                  hasReferences={references.length > 0}
+                />
 
-                {!isOperator && (
+                {/* 3. Sub-Navigation Tabs */}
+                <div className="flex items-center gap-2 mb-4 border-b border-slate-200 pb-2">
                   <button
-                    onClick={() => setActiveTab("evaluation")}
-                    id="bezel-tab-evaluation"
+                    onClick={() => setActiveTab("stock")}
+                    id="bezel-tab-stock"
                     className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      activeTab === "evaluation"
-                        ? "bg-blue-600 text-white shadow-2xs"
+                      activeTab === "stock"
+                        ? "bg-slate-900 text-white shadow-2xs"
                         : "text-slate-600 hover:bg-slate-100"
                     }`}
                   >
-                    <Euro className="w-3.5 h-3.5" />
-                    <span>Stock Evaluation (€)</span>
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Live Stock Overview ({references.length})</span>
                   </button>
+
+                  {!isOperator && (
+                    <button
+                      onClick={() => setActiveTab("evaluation")}
+                      id="bezel-tab-evaluation"
+                      className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        activeTab === "evaluation"
+                          ? "bg-blue-600 text-white shadow-2xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      <Euro className="w-3.5 h-3.5" />
+                      <span>Stock Evaluation (€)</span>
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => setActiveTab("history")}
+                    id="bezel-tab-history"
+                    className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      activeTab === "history"
+                        ? "bg-slate-900 text-white shadow-2xs"
+                        : "text-slate-600 hover:bg-slate-100"
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>Operations Log ({operations.length})</span>
+                  </button>
+                </div>
+
+                {/* 4. Tab Content */}
+                {activeTab === "stock" || (isOperator && activeTab === "evaluation") ? (
+                  <BezelStockTable
+                    references={references}
+                    onOpenModal={handleOpenModal}
+                    userRole={currentUser.role}
+                  />
+                ) : activeTab === "evaluation" && !isOperator ? (
+                  <BezelEvaluationView
+                    references={references}
+                  />
+                ) : (
+                  <BezelHistoryTable
+                    operations={operations}
+                    references={references}
+                    userRole={currentUser.role}
+                    operatorName={currentUser.fullName}
+                    onSuccess={(msg) => showToast(msg, "success")}
+                    onError={(err) => showToast(err, "error")}
+                  />
                 )}
-
-                <button
-                  onClick={() => setActiveTab("history")}
-                  id="bezel-tab-history"
-                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    activeTab === "history"
-                      ? "bg-slate-900 text-white shadow-2xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                  }`}
-                >
-                  <History className="w-3.5 h-3.5" />
-                  <span>Operations Log ({operations.length})</span>
-                </button>
               </div>
-
-              {/* 4. Tab Content */}
-              {activeTab === "stock" || (isOperator && activeTab === "evaluation") ? (
-                <BezelStockTable
-                  references={references}
-                  onOpenModal={handleOpenModal}
-                  userRole={currentUser.role}
-                />
-              ) : activeTab === "evaluation" && !isOperator ? (
-                <BezelEvaluationView
-                  references={references}
-                />
-              ) : (
-                <BezelHistoryTable
-                  operations={operations}
-                  references={references}
-                  userRole={currentUser.role}
-                  operatorName={currentUser.fullName}
-                  onSuccess={(msg) => showToast(msg, "success")}
-                  onError={(err) => showToast(err, "error")}
-                />
-              )}
-            </div>
-          )}
+            )}
+          </Suspense>
         </main>
       </div>
 
-      {/* 5. Operation Modals */}
-      <BezelOperationsModals
-        activeModal={activeModal}
-        onClose={() => {
-          setActiveModal(null);
-          setSelectedReferenceCode(undefined);
-        }}
-        references={references}
-        currentUser={currentUser}
-        onSuccess={(msg) => showToast(msg, "success")}
-        onError={(err) => showToast(err, "error")}
-        selectedReferenceCode={selectedReferenceCode}
-      />
+      {/* 5. Operation Modals (mounted on demand to avoid hidden PDF/form overhead) */}
+      {activeModal !== null && (
+        <Suspense fallback={null}>
+          <BezelOperationsModals
+            activeModal={activeModal}
+            onClose={() => {
+              setActiveModal(null);
+              setSelectedReferenceCode(undefined);
+            }}
+            references={references}
+            currentUser={currentUser}
+            onSuccess={(msg) => showToast(msg, "success")}
+            onError={(err) => showToast(err, "error")}
+            selectedReferenceCode={selectedReferenceCode}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

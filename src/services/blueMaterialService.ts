@@ -88,11 +88,11 @@ export function subscribeToBlueMaterialMovements(
 export async function seedBlueMaterialIfEmpty(): Promise<boolean> {
   try {
     const snap = await getDoc(SETTINGS_DOC_REF);
-    // If not exists or if it still has the temporary 5-roll demo seed
-    const shouldInitializeToOneRoll = !snap.exists() || (snap.exists() && snap.data().totalAvailableRolls === 5);
+    // Only initialize when the settings document does not exist yet — never overwrite live inventory
+    const shouldInitializeToOneRoll = !snap.exists();
 
     if (shouldInitializeToOneRoll) {
-      const currentCoverage = snap.exists() ? (Number(snap.data().coveragePerRoll) || 5000) : 5000;
+      const currentCoverage = 5000;
       await setDoc(SETTINGS_DOC_REF, {
         coveragePerRoll: currentCoverage,
         totalAvailableRolls: 1,
@@ -135,6 +135,8 @@ export async function seedBlueMaterialIfEmpty(): Promise<boolean> {
  * Records receipt of Blue Material rolls.
  * Updates total available rolls atomically and creates an authoritative audit record.
  */
+const inFlightBlueMaterialReceipts = new Set<string>();
+
 export async function addBlueMaterialReceipt(params: {
   rolls: number;
   receivedDate: string;
@@ -142,52 +144,64 @@ export async function addBlueMaterialReceipt(params: {
 }): Promise<string> {
   const { rolls, receivedDate, currentUser } = params;
 
-  if (!rolls || rolls <= 0 || !Number.isFinite(rolls)) {
-    throw new Error("Number of rolls must be a positive number.");
+  const cleanRolls = Math.round(Number(rolls));
+  if (!Number.isFinite(Number(rolls)) || cleanRolls <= 0) {
+    throw new Error("Number of rolls must be a positive integer.");
   }
+
+  const normalizedDate = receivedDate || new Date().toISOString().slice(0, 10);
+  const lockKey = `${currentUser.id || currentUser.fullName}:${normalizedDate}:${cleanRolls}`;
+  if (inFlightBlueMaterialReceipts.has(lockKey)) {
+    throw new Error("A duplicate Blue Material receipt is already being saved. Please wait.");
+  }
+  inFlightBlueMaterialReceipts.add(lockKey);
 
   const opId = `BM-${Date.now().toString().slice(-6)}`;
 
-  await runTransaction(db, async (transaction) => {
-    const settingsSnap = await transaction.get(SETTINGS_DOC_REF);
-    let currentRolls = 0;
-    let coverage = 5000;
+  try {
+    await runTransaction(db, async (transaction) => {
+      const settingsSnap = await transaction.get(SETTINGS_DOC_REF);
+      let currentRolls = 0;
+      let coverage = 5000;
 
-    if (settingsSnap.exists()) {
-      const data = settingsSnap.data();
-      currentRolls = Number(data.totalAvailableRolls) || 0;
-      coverage = Number(data.coveragePerRoll) || 5000;
-    }
+      if (settingsSnap.exists()) {
+        const data = settingsSnap.data();
+        currentRolls = Number(data.totalAvailableRolls) || 0;
+        coverage = Number(data.coveragePerRoll) || 5000;
+      }
 
-    const newTotal = currentRolls + rolls;
+      const newTotal = currentRolls + cleanRolls;
 
-    // Update settings document with new total rolls
-    transaction.set(
-      SETTINGS_DOC_REF,
-      {
-        totalAvailableRolls: newTotal,
-        coveragePerRoll: coverage,
-        updatedAt: serverTimestamp(),
-        updatedBy: currentUser.fullName,
-      },
-      { merge: true }
-    );
+      // Update settings document with new total rolls
+      transaction.set(
+        SETTINGS_DOC_REF,
+        {
+          totalAvailableRolls: newTotal,
+          coveragePerRoll: coverage,
+          updatedAt: serverTimestamp(),
+          updatedBy: currentUser.fullName,
+        },
+        { merge: true }
+      );
 
-    // Create immutable receipt movement document
-    const movementRef = doc(MOVEMENTS_COL_REF);
-    transaction.set(movementRef, {
-      operationId: opId,
-      type: "RECEIPT",
-      rolls: Math.round(rolls),
-      receivedDate: receivedDate || new Date().toISOString().slice(0, 10),
-      operatorName: currentUser.fullName,
-      userId: currentUser.id,
-      timestamp: serverTimestamp(),
-      createdAt: serverTimestamp(),
+      // Create immutable receipt movement document
+      const movementRef = doc(MOVEMENTS_COL_REF);
+      transaction.set(movementRef, {
+        operationId: opId,
+        type: "RECEIPT",
+        rolls: cleanRolls,
+        receivedDate: normalizedDate,
+        operatorName: currentUser.fullName,
+        userId: currentUser.id,
+        timestamp: serverTimestamp(),
+        createdAt: serverTimestamp(),
+      });
     });
-  });
 
-  return opId;
+    return opId;
+  } finally {
+    inFlightBlueMaterialReceipts.delete(lockKey);
+  }
 }
 
 /**

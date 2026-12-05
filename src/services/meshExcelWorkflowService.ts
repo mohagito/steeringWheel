@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  documentId,
   enableNetwork,
   getDoc,
   getDocs,
@@ -10,7 +11,7 @@ import {
   where,
   Firestore
 } from "firebase/firestore";
-import { db } from "../firebase";
+import { db, auth } from "../firebase";
 import {
   Reference,
   User,
@@ -96,6 +97,7 @@ export const MESH_EXCEL_LOCK_COLLECTION = "mesh_excel_post_locks";
 const inFlightImportLocks = new Set<string>();
 const inFlightApprovalLocks = new Set<string>();
 const inFlightEmailLocks = new Set<string>();
+const inFlightPostScanEditLocks = new Set<string>();
 
 /**
  * Normalizes invoice number / supplier for deterministic duplicate detection keys.
@@ -141,6 +143,15 @@ export function buildStockApprovalLockId(invoiceId: string): string {
 export function buildStockRefPostLockId(invoiceId: string, reference: string): string {
   const safeRef = normalizeDedupToken(reference);
   return `stock_ref__${invoiceId}__${safeRef}`.slice(0, 128);
+}
+
+/**
+ * Deterministic idempotency lock ID for Manager post-scan edit requests.
+ * Ensures network retries or duplicate submissions can never apply the same adjustment twice.
+ */
+export function buildPostScanEditLockId(invoiceId: string, requestId: string): string {
+  const safeReq = normalizeDedupToken(requestId);
+  return `edit_req__${invoiceId}__${safeReq}`.slice(0, 128);
 }
 
 /**
@@ -762,12 +773,22 @@ async function defaultHttpRecapEmailSender(payload: {
 }): Promise<MeshExcelEmailNotificationRecord> {
   const attemptedAt = new Date().toISOString();
   try {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest"
+    };
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
+    } catch {
+      // Proceed without Authorization header if not available in isolated unit test environments
+    }
+
     const resp = await fetch("/api/mesh-excel/notify-recap", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Requested-With": "XMLHttpRequest"
-      },
+      headers,
       body: JSON.stringify(payload)
     });
     const data: any = await resp.json().catch(() => ({}));
@@ -952,6 +973,75 @@ export async function fetchManagerExpectedInvoice(
 }
 
 /**
+ * Manager-only batched fetch for private expected invoice documents.
+ * Uses Firestore `where(documentId(), "in", chunk)` (30 docs/query) to eliminate N+1 reads
+ * on live Firestore, with automatic fallback to individual `getDoc` calls for custom/test stores.
+ */
+export async function fetchManagerExpectedInvoicesBatch(
+  invoiceIds: string[],
+  actingUser: User,
+  store?: MeshWorkflowStoreAdapter
+): Promise<Record<string, MeshExcelInvoicePrivate | null>> {
+  const isLiveStore = !store;
+  const session = guardSession(actingUser, isLiveStore);
+  guardManagerOrAdmin("MESH_EXCEL_READ_EXPECTED_INVOICE", session.role, session.fullName, isLiveStore);
+
+  const uniqueIds = Array.from(new Set(invoiceIds.map((id) => (id || "").trim()).filter(Boolean)));
+  const result: Record<string, MeshExcelInvoicePrivate | null> = {};
+  if (uniqueIds.length === 0) return result;
+
+  for (const id of uniqueIds) {
+    result[id] = null;
+  }
+
+  // On live Firestore, batch up to 30 document IDs per `in` query to cut network roundtrips by up to 30x
+  if (isLiveStore && uniqueIds.length > 1) {
+    const CHUNK_SIZE = 30;
+    const chunks: string[][] = [];
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      chunks.push(uniqueIds.slice(i, i + CHUNK_SIZE));
+    }
+
+    try {
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          const q = query(
+            collection(db, MESH_EXCEL_PRIVATE_COLLECTION),
+            where(documentId(), "in", chunk)
+          );
+          const snap = await getDocs(q);
+          snap.forEach((docSnap) => {
+            result[docSnap.id] = {
+              id: docSnap.id,
+              ...docSnap.data()
+            } as unknown as MeshExcelInvoicePrivate;
+          });
+        })
+      );
+      return result;
+    } catch {
+      // Fall back gracefully to individual reads if a transient offline error or rule mismatch occurs
+    }
+  }
+
+  const activeStore = store || createLiveFirestoreAdapter();
+  const entries = await Promise.all(
+    uniqueIds.map(async (id) => {
+      try {
+        const raw = await activeStore.getDoc(MESH_EXCEL_PRIVATE_COLLECTION, id);
+        return [id, raw ? (raw as unknown as MeshExcelInvoicePrivate) : null] as const;
+      } catch {
+        return [id, null] as const;
+      }
+    })
+  );
+  for (const [id, docItem] of entries) {
+    result[id] = docItem;
+  }
+  return result;
+}
+
+/**
  * Pure side-by-side comparison engine:
  * Compares Original Excel Invoice (`expectedLines`) vs Operator Physical Scan (`verificationAttempt` or live `items`).
  * Identifies:
@@ -1000,6 +1090,14 @@ export function computeMeshExcelComparison(
   let missingCount = 0;
   let unexpectedCount = 0;
 
+  // Build O(1) lookup map once instead of scanning catalogReferences linearly for every line
+  const catalogByCode = new Map<string, Reference>();
+  for (const ref of catalogReferences) {
+    if (ref?.code) {
+      catalogByCode.set(ref.code.trim().toUpperCase(), ref);
+    }
+  }
+
   for (const code of allCodes) {
     const exp = expectedMap.get(code);
     const act = actualMap.get(code);
@@ -1008,7 +1106,7 @@ export function computeMeshExcelComparison(
     const remainingQty = Math.max(0, expectedQty - verifiedQty);
     const difference = verifiedQty - expectedQty;
 
-    const catalogMatch = catalogReferences.find((r) => r.code.trim().toUpperCase() === code);
+    const catalogMatch = catalogByCode.get(code);
     const description =
       exp?.description ||
       exp?.catalogDescription ||
@@ -1799,7 +1897,7 @@ export async function recoverPartialMeshExcelStockPosting(
 export async function approveAndPostMeshExcelInvoice(
   params: {
     invoiceId: string;
-    approvedLines: MeshExcelApprovedLine[];
+    approvedLines?: MeshExcelApprovedLine[];
     actingUser: User;
     attemptNumber?: number;
     comment?: string;
@@ -1814,41 +1912,52 @@ export async function approveAndPostMeshExcelInvoice(
   if (!params.invoiceId || !params.invoiceId.trim()) {
     throw new Error("Invoice ID is required.");
   }
-  if (!Array.isArray(params.approvedLines) || params.approvedLines.length === 0) {
+
+  const hasExplicitApprovedLines = Array.isArray(params.approvedLines) && params.approvedLines.length > 0;
+  if (params.approvedLines !== undefined && !hasExplicitApprovedLines) {
     throw new Error("Explicit Manager-approved reference quantities are required before posting to Stock 1.");
   }
 
-  // Validate approved lines before starting transaction
-  const seenRefs = new Set<string>();
-  const sanitizedApprovedLines: MeshExcelApprovedLine[] = params.approvedLines.map((line) => {
-    const cleanRef = (line.reference || "").trim().toUpperCase();
-    if (!cleanRef) throw new Error("Approved line is missing a reference code.");
-    if (seenRefs.has(cleanRef)) {
-      throw new Error(`Duplicate reference "${cleanRef}" in approved lines payload.`);
-    }
-    seenRefs.add(cleanRef);
+  const validateApprovedLines = (rawLines: MeshExcelApprovedLine[]): {
+    sanitized: MeshExcelApprovedLine[];
+    seenRefs: Set<string>;
+  } => {
+    const seenRefs = new Set<string>();
+    const sanitized: MeshExcelApprovedLine[] = rawLines.map((line) => {
+      const cleanRef = (line.reference || "").trim().toUpperCase();
+      if (!cleanRef) throw new Error("Approved line is missing a reference code.");
+      if (seenRefs.has(cleanRef)) {
+        throw new Error(`Duplicate reference "${cleanRef}" in approved lines payload.`);
+      }
+      seenRefs.add(cleanRef);
 
-    const qty = Number(line.approvedQty);
-    if (!Number.isInteger(qty) || qty < 0 || qty > 1000000) {
-      throw new Error(`Invalid approved quantity (${line.approvedQty}) for reference ${cleanRef}. Must be a whole number >= 0.`);
-    }
-    const hasDiff = line.expectedQty !== line.verifiedQty;
-    if (hasDiff && line.resolutionSource === "exact_match") {
-      throw new Error(
-        `DISCREPANCY_UNRESOLVED: Reference ${cleanRef} has a discrepancy (Excel: ${line.expectedQty} vs Scanned: ${line.verifiedQty}). Manager must explicitly choose Excel, Scanned, Custom, or Excluded.`
-      );
-    }
+      const qty = Number(line.approvedQty);
+      if (!Number.isInteger(qty) || qty < 0 || qty > 1000000) {
+        throw new Error(
+          `Invalid approved quantity (${line.approvedQty}) for reference ${cleanRef}. Must be a whole number >= 0.`
+        );
+      }
+      const hasDiff = line.expectedQty !== line.verifiedQty;
+      if (hasDiff && line.resolutionSource === "exact_match") {
+        throw new Error(
+          `DISCREPANCY_UNRESOLVED: Reference ${cleanRef} has a discrepancy (Excel: ${line.expectedQty} vs Scanned: ${line.verifiedQty}). Manager must explicitly choose Excel, Scanned, Custom, or Excluded.`
+        );
+      }
 
-    return {
-      reference: cleanRef,
-      description: line.description || "",
-      expectedQty: Number(line.expectedQty) || 0,
-      verifiedQty: Number(line.verifiedQty) || 0,
-      approvedQty: qty,
-      resolutionSource: line.resolutionSource,
-      note: line.note?.trim() || undefined
-    };
-  });
+      return {
+        reference: cleanRef,
+        description: line.description || "",
+        expectedQty: Number(line.expectedQty) || 0,
+        verifiedQty: Number(line.verifiedQty) || 0,
+        approvedQty: qty,
+        resolutionSource: line.resolutionSource,
+        note: line.note?.trim() || undefined
+      };
+    });
+    return { sanitized, seenRefs };
+  };
+
+  const preValidated = hasExplicitApprovedLines ? validateApprovedLines(params.approvedLines!) : null;
 
   // Client-side mutex against simultaneous clicks
   if (inFlightApprovalLocks.has(params.invoiceId)) {
@@ -1908,8 +2017,40 @@ export async function approveAndPostMeshExcelInvoice(
         );
       }
 
-      // Verify that all comparison references (expected + scanned) are accounted for in approvedLines
+      // Verify that all comparison references (expected + scanned) are accounted for in approvedLines.
+      // If approvedLines was omitted, derive final quantities from saved Manager pending corrections
+      // (`adjustedReferenceTotals`) with fallback to Operator's scanned quantities.
       const comparison = computeMeshExcelComparison(existingPrivate.expectedLines, activeAttempt);
+      let sanitizedApprovedLines: MeshExcelApprovedLine[];
+      let seenRefs: Set<string>;
+      if (preValidated) {
+        sanitizedApprovedLines = preValidated.sanitized;
+        seenRefs = preValidated.seenRefs;
+      } else {
+        const savedAdjusted = existingPublic.adjustedReferenceTotals || {};
+        const derivedLines: MeshExcelApprovedLine[] = comparison.rows.map((compRow) => {
+          const code = compRow.reference.trim().toUpperCase();
+          const hasManagerEdit = typeof savedAdjusted[code] === "number";
+          const approvedQty = hasManagerEdit ? savedAdjusted[code] : compRow.verifiedQty;
+          const resolutionSource: MeshExcelApprovedLine["resolutionSource"] = hasManagerEdit
+            ? "custom"
+            : compRow.expectedQty === compRow.verifiedQty
+            ? "exact_match"
+            : "scanned";
+          return {
+            reference: code,
+            description: compRow.description || "",
+            expectedQty: compRow.expectedQty,
+            verifiedQty: compRow.verifiedQty,
+            approvedQty,
+            resolutionSource
+          };
+        });
+        const validated = validateApprovedLines(derivedLines);
+        sanitizedApprovedLines = validated.sanitized;
+        seenRefs = validated.seenRefs;
+      }
+
       for (const compRow of comparison.rows) {
         if (!seenRefs.has(compRow.reference)) {
           throw new Error(
@@ -1917,7 +2058,7 @@ export async function approveAndPostMeshExcelInvoice(
           );
         }
       }
-      const hasAnyDiscrepancy = !comparison.isExactMatch;
+      const hasAnyDiscrepancy = !comparison.isExactMatch || Boolean(existingPublic.modifiedAfterScanning);
       if (hasAnyDiscrepancy && !(params.comment || "").trim()) {
         throw new Error(
           "DISCREPANCY_NOTE_REQUIRED: This invoice has differences between Excel and Operator scan. Please enter a short Manager resolution note before approving."
@@ -2199,12 +2340,224 @@ export interface EditPostedMeshExcelRefResult {
   stock1After: number;
 }
 
+export interface EditPendingMeshExcelRefResult {
+  publicInvoice: MeshExcelInvoicePublic;
+  adjustment: MeshExcelPostScanAdjustment;
+}
+
+/**
+ * MANAGER PENDING POST-SCAN INVOICE EDIT (ZERO STOCK IMPACT):
+ * Allows a Manager/Supervisor to correct an Operator's scanned quantities on an invoice that is
+ * still pending Manager approval (`status === "operator_submitted"`, `stockPosted === false`).
+ *
+ * - Preserves original operator scans (`verificationAttempts`, `latestVerification`) and immutable Excel lines.
+ * - Flags the invoice as `modifiedAfterScanning: true` ("Modified After Scanning").
+ * - Does NOT post any stock before Manager approval.
+ * - Prevents duplicate/retried edits via deterministic `requestId` lock + in-flight mutex.
+ */
+export async function editPendingMeshExcelReferenceQuantity(
+  params: {
+    invoiceId: string;
+    reference: string;
+    newQuantity: number;
+    reason: string;
+    actingUser: User;
+    requestId?: string;
+  },
+  store?: MeshWorkflowStoreAdapter
+): Promise<EditPendingMeshExcelRefResult> {
+  const isLiveStore = !store;
+  const activeStore = store || createLiveFirestoreAdapter();
+  const session = guardSession(params.actingUser, isLiveStore);
+  guardManagerOrAdmin("MESH_EXCEL_PENDING_POST_SCAN_EDIT", session.role, session.fullName, isLiveStore);
+
+  if (!params.invoiceId || !params.invoiceId.trim()) {
+    throw new Error("Invoice ID is required.");
+  }
+
+  const refCode = (params.reference || "").trim().toUpperCase();
+  if (!refCode) {
+    throw new Error("Mesh reference code is required.");
+  }
+
+  if (
+    typeof params.newQuantity !== "number" ||
+    !Number.isInteger(params.newQuantity) ||
+    params.newQuantity < 0 ||
+    params.newQuantity > 1000000
+  ) {
+    throw new Error("New quantity must be a valid whole number (0 or greater).");
+  }
+
+  const cleanReason = (params.reason || "").trim();
+  if (!cleanReason) {
+    throw new Error("A reason is required to modify an invoice after operator scanning.");
+  }
+
+  const lockKey = params.invoiceId.trim();
+  if (inFlightPostScanEditLocks.has(lockKey)) {
+    throw new Error("CONCURRENT_EDIT_BLOCKED: Another modification is already in progress for this invoice.");
+  }
+  inFlightPostScanEditLocks.add(lockKey);
+
+  const cleanRequestId = (params.requestId || "").trim();
+  const editLockId = cleanRequestId ? buildPostScanEditLockId(params.invoiceId, cleanRequestId) : null;
+
+  try {
+    return await activeStore.runTransaction(async (tx) => {
+      const [pubRaw, existingEditLock, refRaw] = await Promise.all([
+        tx.get(MESH_EXCEL_PUBLIC_COLLECTION, params.invoiceId),
+        editLockId ? tx.get(MESH_EXCEL_LOCK_COLLECTION, editLockId) : Promise.resolve(null),
+        tx.get("references", refCode)
+      ]);
+
+      if (!pubRaw) {
+        throw new Error(`Mesh Excel invoice "${params.invoiceId}" not found.`);
+      }
+      if (existingEditLock) {
+        throw new Error(
+          `DUPLICATE_EDIT_BLOCKED: Edit request "${cleanRequestId}" was already applied to this invoice.`
+        );
+      }
+
+      const existingPublic = pubRaw as MeshExcelInvoicePublic;
+      if (existingPublic.status === "rejected" || (existingPublic.status as string) === "cancelled") {
+        throw new Error(
+          `EDIT_BLOCKED: Cannot modify a ${String(existingPublic.status).toUpperCase()} invoice ("${existingPublic.invoiceNumber}").`
+        );
+      }
+      if (existingPublic.stockPosted || existingPublic.status === "stock_posted" || existingPublic.status === "approved") {
+        throw new Error(
+          `EDIT_BLOCKED: Invoice "${existingPublic.invoiceNumber}" is already posted to Stock 1. Use posted invoice correction.`
+        );
+      }
+      if (existingPublic.status !== "operator_submitted" || !existingPublic.latestVerification) {
+        throw new Error(
+          `EDIT_BLOCKED: Invoice "${existingPublic.invoiceNumber}" must be scanned and submitted by an Operator before Manager post-scan correction.`
+        );
+      }
+
+      if (!refRaw) {
+        throw new Error(`Reference "${refCode}" not found in master stock catalog.`);
+      }
+      const existingRef = refRaw as Reference;
+      if ((existingRef.materialType || "").trim().toLowerCase() !== "mesh") {
+        throw new Error(
+          `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh reference and cannot be edited from Mesh invoices.`
+        );
+      }
+
+      const existingAdjustedMap: Record<string, number> = {
+        ...(existingPublic.adjustedReferenceTotals || {})
+      };
+
+      const aggLine = (existingPublic.latestVerification.aggregatedByReference || []).find(
+        (a) => a.reference.trim().toUpperCase() === refCode
+      );
+      const originalScannedQty = aggLine
+        ? Number(aggLine.quantity) || 0
+        : (existingPublic.latestVerification.items || [])
+            .filter((it) => it.reference.trim().toUpperCase() === refCode)
+            .reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+
+      const currentEffectiveQty =
+        typeof existingAdjustedMap[refCode] === "number"
+          ? existingAdjustedMap[refCode]
+          : originalScannedQty;
+
+      const delta = params.newQuantity - currentEffectiveQty;
+      if (delta === 0) {
+        throw new Error(`No change: "${refCode}" is already set to ${currentEffectiveQty.toLocaleString()} PCS.`);
+      }
+
+      const now = new Date().toISOString();
+      const adjId = cleanRequestId
+        ? `adj-pending-${cleanRequestId}`.replace(/[^a-zA-Z0-9_\-:.]/g, "_").slice(0, 100)
+        : `adj-pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      const currentStock1 = Number(existingRef.stock1) || 0;
+      const adjustmentRecord: MeshExcelPostScanAdjustment = {
+        id: adjId,
+        requestId: cleanRequestId || undefined,
+        invoiceStatusAtEdit: "pending",
+        reference: refCode,
+        originalScannedQty,
+        oldQty: currentEffectiveQty,
+        newQty: params.newQuantity,
+        delta,
+        stock1Before: currentStock1,
+        stock1After: currentStock1, // ZERO stock change while pending approval
+        transactionId: "PENDING_APPROVAL",
+        modifiedBy: session.fullName,
+        modifiedById: session.id,
+        modifiedAt: now,
+        reason: cleanReason
+      };
+
+      const nextAdjustedMap: Record<string, number> = {
+        ...existingAdjustedMap,
+        [refCode]: params.newQuantity
+      };
+
+      const prevAdjustments = Array.isArray(existingPublic.postScanAdjustments)
+        ? existingPublic.postScanAdjustments
+        : [];
+      const prevDecisions = Array.isArray(existingPublic.decisionHistory)
+        ? existingPublic.decisionHistory
+        : [];
+
+      const decisionEntry: MeshExcelManagerDecisionRecord = {
+        action: "manager_post_scan_edit",
+        decidedBy: session.fullName,
+        decidedById: session.id,
+        decidedAt: now,
+        reason: cleanReason,
+        comment: `Modified After Scanning (Pending Approval — 0 Stock Impact): ${refCode} ${currentEffectiveQty} -> ${params.newQuantity} PCS`
+      };
+
+      const updatedPublic: MeshExcelInvoicePublic = {
+        ...existingPublic,
+        modifiedAfterScanning: true,
+        modifiedAfterScanningAt: now,
+        modifiedAfterScanningBy: session.fullName,
+        adjustedReferenceTotals: nextAdjustedMap,
+        postScanAdjustments: [...prevAdjustments, adjustmentRecord],
+        decisionHistory: [...prevDecisions, decisionEntry],
+        updatedAt: now
+      };
+
+      if (editLockId) {
+        tx.set(MESH_EXCEL_LOCK_COLLECTION, editLockId, {
+          id: editLockId,
+          lockType: "post_scan_edit",
+          invoiceId: params.invoiceId,
+          reference: refCode,
+          requestId: cleanRequestId,
+          modifiedBy: session.fullName,
+          modifiedAt: now
+        });
+      }
+
+      assertPublicInvoiceIsBlind(updatedPublic);
+      tx.set(MESH_EXCEL_PUBLIC_COLLECTION, params.invoiceId, updatedPublic);
+
+      return {
+        publicInvoice: updatedPublic,
+        adjustment: adjustmentRecord
+      };
+    });
+  } finally {
+    inFlightPostScanEditLocks.delete(lockKey);
+  }
+}
+
 /**
  * MANAGER POST-SCAN INVOICE EDIT (ATOMIC STOCK 1 RECONCILIATION):
  * Allows a Manager/Supervisor to correct an Operator's scanning mistake on an already stock-posted
  * Mesh Excel invoice. Atomically adjusts ONLY Stock 1 for the target reference by the exact delta
- * (`newQuantity - currentEffectiveQty`), blocks negative stock, writes an immutable audit entry in
- * `transactions`, and flags the invoice as `modifiedAfterScanning: true` ("Modified After Scanning").
+ * (`newQuantity - currentEffectiveQty`), blocks negative stock, enforces `requestId` idempotency,
+ * writes an immutable audit entry in `transactions`, and flags the invoice as
+ * `modifiedAfterScanning: true` ("Modified After Scanning").
  *
  * Original Excel lines (`mesh_excel_invoices_private`) and historical `verificationAttempts` remain
  * 100% immutable. Stock 2, Stock 3, and Bezel collections are NEVER modified.
@@ -2216,6 +2569,7 @@ export async function editPostedMeshExcelReferenceQuantity(
     newQuantity: number;
     reason: string;
     actingUser: User;
+    requestId?: string;
   },
   store?: MeshWorkflowStoreAdapter
 ): Promise<EditPostedMeshExcelRefResult> {
@@ -2247,184 +2601,240 @@ export async function editPostedMeshExcelReferenceQuantity(
     throw new Error("A reason is required to modify an invoice after operator scanning.");
   }
 
-  return await activeStore.runTransaction(async (tx) => {
-    // 1. ALL READS FIRST
-    const pubRaw = await tx.get(MESH_EXCEL_PUBLIC_COLLECTION, params.invoiceId);
-    if (!pubRaw) {
-      throw new Error(`Mesh Excel invoice "${params.invoiceId}" not found.`);
-    }
-    const existingPublic = pubRaw as MeshExcelInvoicePublic;
+  const lockKey = params.invoiceId.trim();
+  if (inFlightPostScanEditLocks.has(lockKey)) {
+    throw new Error("CONCURRENT_EDIT_BLOCKED: Another modification is already in progress for this invoice.");
+  }
+  inFlightPostScanEditLocks.add(lockKey);
 
-    if (
-      !existingPublic.stockPosted ||
-      (existingPublic.status !== "stock_posted" && existingPublic.status !== "approved")
-    ) {
-      throw new Error(
-        `EDIT_BLOCKED: Invoice "${existingPublic.invoiceNumber}" has not been posted to Stock 1 yet. Only posted invoices can be edited here.`
-      );
-    }
+  const cleanRequestId = (params.requestId || "").trim();
+  const editLockId = cleanRequestId ? buildPostScanEditLockId(params.invoiceId, cleanRequestId) : null;
 
-    const privRaw = await tx.get(MESH_EXCEL_PRIVATE_COLLECTION, params.invoiceId);
-    const existingPrivate = (privRaw || null) as MeshExcelInvoicePrivate | null;
+  try {
+    return await activeStore.runTransaction(async (tx) => {
+      // 1. ALL READS FIRST
+      const [pubRaw, privRaw, refRaw, existingEditLock] = await Promise.all([
+        tx.get(MESH_EXCEL_PUBLIC_COLLECTION, params.invoiceId),
+        tx.get(MESH_EXCEL_PRIVATE_COLLECTION, params.invoiceId),
+        tx.get("references", refCode),
+        editLockId ? tx.get(MESH_EXCEL_LOCK_COLLECTION, editLockId) : Promise.resolve(null)
+      ]);
 
-    const refRaw = await tx.get("references", refCode);
-    if (!refRaw) {
-      throw new Error(`Reference "${refCode}" not found in master stock catalog.`);
-    }
-    const existingRef = refRaw as Reference;
-    if ((existingRef.materialType || "").trim().toLowerCase() !== "mesh") {
-      throw new Error(
-        `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh reference and cannot be edited from Mesh invoices.`
-      );
-    }
-
-    // 2. COMPUTE CURRENT EFFECTIVE QUANTITY POSTED FOR THIS REFERENCE
-    const existingAdjustedMap: Record<string, number> = {
-      ...(existingPublic.adjustedReferenceTotals || {})
-    };
-
-    let currentEffectiveQty: number;
-    if (typeof existingAdjustedMap[refCode] === "number") {
-      currentEffectiveQty = existingAdjustedMap[refCode];
-    } else {
-      const postedRec = (existingPrivate?.postedReferences || []).find(
-        (r) => r.reference.trim().toUpperCase() === refCode
-      );
-      if (postedRec) {
-        currentEffectiveQty = Number(postedRec.addedQty) || 0;
-      } else {
-        const approvedRec = (existingPrivate?.approvedLines || []).find(
-          (l) => l.reference.trim().toUpperCase() === refCode
+      if (!pubRaw) {
+        throw new Error(`Mesh Excel invoice "${params.invoiceId}" not found.`);
+      }
+      if (existingEditLock) {
+        throw new Error(
+          `DUPLICATE_EDIT_BLOCKED: Adjustment request "${cleanRequestId}" was already applied to this invoice.`
         );
-        if (approvedRec) {
-          currentEffectiveQty = Number(approvedRec.approvedQty) || 0;
-        } else {
-          // Fallback to operator latestVerification items sum for this reference
-          const scannedItems = existingPublic.latestVerification?.items || [];
-          currentEffectiveQty = scannedItems
+      }
+
+      const existingPublic = pubRaw as MeshExcelInvoicePublic;
+
+      if (existingPublic.status === "rejected" || (existingPublic.status as string) === "cancelled") {
+        throw new Error(
+          `EDIT_BLOCKED: Cannot modify a ${String(existingPublic.status).toUpperCase()} invoice ("${existingPublic.invoiceNumber}").`
+        );
+      }
+
+      if (
+        !existingPublic.stockPosted ||
+        (existingPublic.status !== "stock_posted" && existingPublic.status !== "approved")
+      ) {
+        throw new Error(
+          `EDIT_BLOCKED: Invoice "${existingPublic.invoiceNumber}" has not been posted to Stock 1 yet. Only posted invoices can be edited here.`
+        );
+      }
+
+      const existingPrivate = (privRaw || null) as MeshExcelInvoicePrivate | null;
+
+      if (!refRaw) {
+        throw new Error(`Reference "${refCode}" not found in master stock catalog.`);
+      }
+      const existingRef = refRaw as Reference;
+      if ((existingRef.materialType || "").trim().toLowerCase() !== "mesh") {
+        throw new Error(
+          `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh reference and cannot be edited from Mesh invoices.`
+        );
+      }
+
+      // 2. COMPUTE ORIGINAL SCANNED & CURRENT EFFECTIVE QUANTITY POSTED FOR THIS REFERENCE
+      const origAggLine = (existingPublic.latestVerification?.aggregatedByReference || []).find(
+        (a) => a.reference.trim().toUpperCase() === refCode
+      );
+      const originalScannedQty = origAggLine
+        ? Number(origAggLine.quantity) || 0
+        : (existingPublic.latestVerification?.items || [])
             .filter((it) => it.reference.trim().toUpperCase() === refCode)
             .reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+
+      const existingAdjustedMap: Record<string, number> = {
+        ...(existingPublic.adjustedReferenceTotals || {})
+      };
+
+      let currentEffectiveQty: number;
+      if (typeof existingAdjustedMap[refCode] === "number") {
+        currentEffectiveQty = existingAdjustedMap[refCode];
+      } else {
+        const postedRec = (existingPrivate?.postedReferences || []).find(
+          (r) => r.reference.trim().toUpperCase() === refCode
+        );
+        if (postedRec) {
+          currentEffectiveQty = Number(postedRec.addedQty) || 0;
+        } else {
+          const approvedRec = (existingPrivate?.approvedLines || []).find(
+            (l) => l.reference.trim().toUpperCase() === refCode
+          );
+          if (approvedRec) {
+            currentEffectiveQty = Number(approvedRec.approvedQty) || 0;
+          } else {
+            currentEffectiveQty = originalScannedQty;
+          }
         }
       }
-    }
 
-    const delta = params.newQuantity - currentEffectiveQty;
-    if (delta === 0) {
-      throw new Error(`No change: "${refCode}" is already set to ${currentEffectiveQty.toLocaleString()} PCS.`);
-    }
+      const delta = params.newQuantity - currentEffectiveQty;
+      if (delta === 0) {
+        throw new Error(`No change: "${refCode}" is already set to ${currentEffectiveQty.toLocaleString()} PCS.`);
+      }
 
-    // 3. NEGATIVE STOCK PROTECTION (Stock 1 ONLY)
-    const stock1Before = Number(existingRef.stock1) || 0;
-    const stock2 = Number(existingRef.stock2) || 0;
-    const stock3 = Number(existingRef.stock3) || 0;
-    const stock1After = stock1Before + delta;
+      // 3. NEGATIVE STOCK PROTECTION (Stock 1 ONLY)
+      const stock1Before = Number(existingRef.stock1) || 0;
+      const stock2 = Number(existingRef.stock2) || 0;
+      const stock3 = Number(existingRef.stock3) || 0;
+      const stock1After = stock1Before + delta;
 
-    if (stock1After < 0) {
-      throw new Error(
-        `NEGATIVE_STOCK_BLOCKED: Cannot reduce "${refCode}" by ${Math.abs(delta).toLocaleString()} PCS because current Stock 1 is only ${stock1Before.toLocaleString()} PCS.`
+      if (stock1After < 0) {
+        throw new Error(
+          `NEGATIVE_STOCK_BLOCKED: Cannot reduce "${refCode}" by ${Math.abs(delta).toLocaleString()} PCS because current Stock 1 is only ${stock1Before.toLocaleString()} PCS.`
+        );
+      }
+
+      const now = new Date().toISOString();
+      const txId = cleanRequestId
+        ? `tx-mxl-edit-${cleanRequestId}-${refCode}`.replace(/[^a-zA-Z0-9_\-:.]/g, "_").slice(0, 120)
+        : `tx-mxl-edit-${Date.now()}-${refCode}-${Math.random().toString(36).slice(2, 6)}`;
+      const adjId = cleanRequestId
+        ? `adj-${cleanRequestId}`.replace(/[^a-zA-Z0-9_\-:.]/g, "_").slice(0, 100)
+        : `adj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      // 4. ATOMIC WRITES
+      // 4a. Update Stock 1 ONLY (Stock 2 & Stock 3 untouched)
+      tx.set(
+        "references",
+        refCode,
+        {
+          stock1: stock1After,
+          currentStock: stock1After + stock2 + stock3,
+          lastUpdate: now
+        },
+        { merge: true }
       );
-    }
 
-    const now = new Date().toISOString();
-    const txId = `tx-mxl-edit-${Date.now()}-${refCode}-${Math.random().toString(36).slice(2, 6)}`;
-    const adjId = `adj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      // 4b. Append immutable Stock 1 adjustment transaction
+      const txRecord: InventoryTransaction = {
+        id: txId,
+        reference: refCode,
+        movementType: delta > 0 ? "STOCK 1 IN" : "STOCK 1 OUT",
+        stock: "Stock 1",
+        destinationStock: "Stock 1",
+        quantity: Math.abs(delta),
+        actualQty: Math.abs(delta),
+        difference: delta,
+        operatorName: session.fullName,
+        timestamp: now,
+        invoiceNumber: existingPublic.invoiceNumber,
+        operationType: "MANAGER_POST_SCAN_EDIT",
+        stock1Before,
+        stock1After,
+        stock2Before: stock2,
+        stock2After: stock2,
+        stock3Before: stock3,
+        stock3After: stock3,
+        status: "edited",
+        notes: `Modified After Scanning (Invoice ${existingPublic.invoiceNumber}): ${refCode} adjusted from ${currentEffectiveQty} to ${params.newQuantity} PCS (${delta > 0 ? `+${delta}` : delta} PCS on Stock 1). Reason: ${cleanReason}`
+      };
+      tx.set("transactions", txId, txRecord);
 
-    // 4. ATOMIC WRITES
-    // 4a. Update Stock 1 ONLY (Stock 2 & Stock 3 untouched)
-    tx.set(
-      "references",
-      refCode,
-      {
-        stock1: stock1After,
-        currentStock: stock1After + stock2 + stock3,
-        lastUpdate: now
-      },
-      { merge: true }
-    );
+      // 4c. Write deterministic idempotency lock when requestId is supplied
+      if (editLockId) {
+        tx.set(MESH_EXCEL_LOCK_COLLECTION, editLockId, {
+          id: editLockId,
+          lockType: "post_scan_edit",
+          invoiceId: params.invoiceId,
+          reference: refCode,
+          requestId: cleanRequestId,
+          transactionId: txId,
+          modifiedBy: session.fullName,
+          modifiedAt: now
+        });
+      }
 
-    // 4b. Append immutable Stock 1 adjustment transaction
-    const txRecord: InventoryTransaction = {
-      id: txId,
-      reference: refCode,
-      movementType: delta > 0 ? "STOCK 1 IN" : "STOCK 1 OUT",
-      stock: "Stock 1",
-      destinationStock: "Stock 1",
-      quantity: Math.abs(delta),
-      actualQty: Math.abs(delta),
-      difference: delta,
-      operatorName: session.fullName,
-      timestamp: now,
-      invoiceNumber: existingPublic.invoiceNumber,
-      operationType: "MANAGER_POST_SCAN_EDIT",
-      stock1Before,
-      stock1After,
-      stock2Before: stock2,
-      stock2After: stock2,
-      stock3Before: stock3,
-      stock3After: stock3,
-      status: "edited",
-      notes: `Modified After Scanning (Invoice ${existingPublic.invoiceNumber}): ${refCode} adjusted from ${currentEffectiveQty} to ${params.newQuantity} PCS (${delta > 0 ? `+${delta}` : delta} PCS on Stock 1). Reason: ${cleanReason}`
-    };
-    tx.set("transactions", txId, txRecord);
+      // 4d. Update mesh_excel_invoices public document
+      const adjustmentRecord: MeshExcelPostScanAdjustment = {
+        id: adjId,
+        requestId: cleanRequestId || undefined,
+        invoiceStatusAtEdit: existingPublic.status === "approved" ? "approved" : "stock_posted",
+        reference: refCode,
+        originalScannedQty,
+        previousApprovedQty: currentEffectiveQty,
+        oldQty: currentEffectiveQty,
+        newQty: params.newQuantity,
+        delta,
+        stock1Before,
+        stock1After,
+        transactionId: txId,
+        modifiedBy: session.fullName,
+        modifiedById: session.id,
+        modifiedAt: now,
+        reason: cleanReason
+      };
 
-    // 4c. Update mesh_excel_invoices public document (compliant with Case A in firestore.rules)
-    const adjustmentRecord: MeshExcelPostScanAdjustment = {
-      id: adjId,
-      reference: refCode,
-      oldQty: currentEffectiveQty,
-      newQty: params.newQuantity,
-      delta,
-      stock1Before,
-      stock1After,
-      transactionId: txId,
-      modifiedBy: session.fullName,
-      modifiedById: session.id,
-      modifiedAt: now,
-      reason: cleanReason
-    };
+      const nextAdjustedMap: Record<string, number> = {
+        ...existingAdjustedMap,
+        [refCode]: params.newQuantity
+      };
 
-    const nextAdjustedMap: Record<string, number> = {
-      ...existingAdjustedMap,
-      [refCode]: params.newQuantity
-    };
+      const prevAdjustments = Array.isArray(existingPublic.postScanAdjustments)
+        ? existingPublic.postScanAdjustments
+        : [];
+      const prevDecisions = Array.isArray(existingPublic.decisionHistory)
+        ? existingPublic.decisionHistory
+        : [];
 
-    const prevAdjustments = Array.isArray(existingPublic.postScanAdjustments)
-      ? existingPublic.postScanAdjustments
-      : [];
-    const prevDecisions = Array.isArray(existingPublic.decisionHistory)
-      ? existingPublic.decisionHistory
-      : [];
+      const decisionEntry: MeshExcelManagerDecisionRecord = {
+        action: "manager_post_scan_edit",
+        decidedBy: session.fullName,
+        decidedById: session.id,
+        decidedAt: now,
+        reason: cleanReason,
+        comment: `Modified After Scanning: ${refCode} ${currentEffectiveQty} -> ${params.newQuantity} PCS (${delta > 0 ? `+${delta}` : delta} PCS)`
+      };
 
-    const decisionEntry: MeshExcelManagerDecisionRecord = {
-      action: "manager_post_scan_edit",
-      decidedBy: session.fullName,
-      decidedById: session.id,
-      decidedAt: now,
-      reason: cleanReason,
-      comment: `Modified After Scanning: ${refCode} ${currentEffectiveQty} -> ${params.newQuantity} PCS (${delta > 0 ? `+${delta}` : delta} PCS)`
-    };
+      const updatedPublic: MeshExcelInvoicePublic = {
+        ...existingPublic,
+        modifiedAfterScanning: true,
+        modifiedAfterScanningAt: now,
+        modifiedAfterScanningBy: session.fullName,
+        adjustedReferenceTotals: nextAdjustedMap,
+        postScanAdjustments: [...prevAdjustments, adjustmentRecord],
+        decisionHistory: [...prevDecisions, decisionEntry],
+        updatedAt: now
+      };
 
-    const updatedPublic: MeshExcelInvoicePublic = {
-      ...existingPublic,
-      modifiedAfterScanning: true,
-      modifiedAfterScanningAt: now,
-      modifiedAfterScanningBy: session.fullName,
-      adjustedReferenceTotals: nextAdjustedMap,
-      postScanAdjustments: [...prevAdjustments, adjustmentRecord],
-      decisionHistory: [...prevDecisions, decisionEntry],
-      updatedAt: now
-    };
+      assertPublicInvoiceIsBlind(updatedPublic);
+      tx.set(MESH_EXCEL_PUBLIC_COLLECTION, params.invoiceId, updatedPublic);
 
-    assertPublicInvoiceIsBlind(updatedPublic);
-    tx.set(MESH_EXCEL_PUBLIC_COLLECTION, params.invoiceId, updatedPublic);
-
-    return {
-      publicInvoice: updatedPublic,
-      adjustment: adjustmentRecord,
-      stock1Before,
-      stock1After
-    };
-  });
+      return {
+        publicInvoice: updatedPublic,
+        adjustment: adjustmentRecord,
+        stock1Before,
+        stock1After
+      };
+    });
+  } finally {
+    inFlightPostScanEditLocks.delete(lockKey);
+  }
 }
 
 /**

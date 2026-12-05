@@ -348,9 +348,9 @@ export default function ScrapPdfModal({
                                         ? "bg-amber-500 text-white shadow-2xs"
                                         : "text-slate-600 hover:text-slate-900"
                                     }`}
-                                    title="Deduct from Regular WIP Stock 2"
+                                    title="Deduct from Normal S2"
                                   >
-                                    Normal
+                                    Normal S2
                                   </button>
                                   <button
                                     type="button"
@@ -360,9 +360,9 @@ export default function ScrapPdfModal({
                                         ? "bg-purple-600 text-white shadow-2xs"
                                         : "text-purple-700 hover:text-purple-900"
                                     }`}
-                                    title="Deduct from Disassembly Stock 2"
+                                    title="Deduct from Unwrapped S2"
                                   >
-                                    Disassembly
+                                    Unwrapped S2
                                   </button>
                                 </div>
                               )}
@@ -386,7 +386,7 @@ export default function ScrapPdfModal({
                                 : item.stock === "Stock 3"
                                 ? "Stock 3"
                                 : item.stock2Subtype === "disassembly"
-                                ? "Disassembly S2"
+                                ? "Unwrapped S2"
                                 : "Normal S2"}
                             </span>
                           </td>
