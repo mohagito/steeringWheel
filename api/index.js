@@ -300,7 +300,10 @@ import {
   cert
 } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { getFirestore } from "firebase-admin/firestore";
+import {
+  getFirestore,
+  initializeFirestore
+} from "firebase-admin/firestore";
 var VALID_ROLES = ["admin", "supervisor", "operator"];
 var SCRYPT_KEYLEN = 64;
 var SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1 };
@@ -813,7 +816,17 @@ function getOrInitFirebaseAdmin(options) {
     }
     adminAuth = getAuth(impersonatedApp);
   }
-  const adminDb = databaseId && databaseId !== "(default)" ? getFirestore(app, databaseId) : getFirestore(app);
+  let adminDb;
+  const hasNamedDb = Boolean(databaseId && databaseId !== "(default)");
+  if (process.env.VERCEL && !isEmulator) {
+    try {
+      adminDb = hasNamedDb ? initializeFirestore(app, { preferRest: true }, databaseId) : initializeFirestore(app, { preferRest: true });
+    } catch {
+      adminDb = hasNamedDb ? getFirestore(app, databaseId) : getFirestore(app);
+    }
+  } else {
+    adminDb = hasNamedDb ? getFirestore(app, databaseId) : getFirestore(app);
+  }
   return { app, adminAuth, customTokenAuth, adminDb };
 }
 var AuthServerController = class {

@@ -23,7 +23,11 @@ import {
   type ServiceAccount
 } from "firebase-admin/app";
 import { getAuth, type Auth as AdminAuth } from "firebase-admin/auth";
-import { getFirestore, type Firestore as AdminFirestore } from "firebase-admin/firestore";
+import {
+  getFirestore,
+  initializeFirestore,
+  type Firestore as AdminFirestore
+} from "firebase-admin/firestore";
 import type { UserRole } from "../types.js";
 
 const VALID_ROLES: readonly UserRole[] = ["admin", "supervisor", "operator"] as const;
@@ -781,10 +785,19 @@ export function getOrInitFirebaseAdmin(options?: {
     adminAuth = getAuth(impersonatedApp);
   }
 
-  const adminDb =
-    databaseId && databaseId !== "(default)"
-      ? getFirestore(app, databaseId)
-      : getFirestore(app);
+  let adminDb: AdminFirestore;
+  const hasNamedDb = Boolean(databaseId && databaseId !== "(default)");
+  if (process.env.VERCEL && !isEmulator) {
+    try {
+      adminDb = hasNamedDb
+        ? initializeFirestore(app, { preferRest: true }, databaseId!)
+        : initializeFirestore(app, { preferRest: true });
+    } catch {
+      adminDb = hasNamedDb ? getFirestore(app, databaseId!) : getFirestore(app);
+    }
+  } else {
+    adminDb = hasNamedDb ? getFirestore(app, databaseId!) : getFirestore(app);
+  }
 
   return { app, adminAuth, customTokenAuth, adminDb };
 }
