@@ -6,7 +6,7 @@ import { createServer as createViteServer } from "vite";
 import {
   createApiApp,
   type CreateApiAppOptions
-} from "./src/server/createApiApp";
+} from "./src/server/createApiApp.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

@@ -3,12 +3,12 @@ import {
   DEFAULT_RECAP_RECIPIENT,
   globalRecapEmailDispatcher,
   resolveEnvEmailTransport
-} from "../services/emailRecapService";
+} from "../services/emailRecapService.js";
 import {
   AuthServerController,
   AuthServiceError,
   createDefaultAuthController
-} from "../services/authServerService";
+} from "../services/authServerService.js";
 
 const FORBIDDEN_EMAIL_KEYS = [
   "expectedLines",

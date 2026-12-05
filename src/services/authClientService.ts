@@ -137,10 +137,14 @@ export async function signInWithServerPin(params: {
         : retryHeader
         ? Number(retryHeader) || undefined
         : undefined;
+    const fallbackMessage =
+      response.status >= 500
+        ? `Authentication server error (HTTP ${response.status}). Please check server configuration.`
+        : "Invalid credentials.";
     throw new ClientAuthError(
-      data?.error || "Invalid credentials.",
+      data?.error || fallbackMessage,
       response.status,
-      data?.code || "LOGIN_FAILED",
+      data?.code || (response.status >= 500 ? "SERVER_ERROR" : "LOGIN_FAILED"),
       retrySeconds
     );
   }

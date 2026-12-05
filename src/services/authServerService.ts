@@ -24,7 +24,7 @@ import {
 } from "firebase-admin/app";
 import { getAuth, type Auth as AdminAuth } from "firebase-admin/auth";
 import { getFirestore, type Firestore as AdminFirestore } from "firebase-admin/firestore";
-import type { UserRole } from "../types";
+import type { UserRole } from "../types.js";
 
 const VALID_ROLES: readonly UserRole[] = ["admin", "supervisor", "operator"] as const;
 const SCRYPT_KEYLEN = 64;
@@ -617,8 +617,14 @@ export function resolveFirebaseAdminServiceAccount(
     }
   }
 
-  const rawJson = (env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+  let rawJson = (env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
   if (rawJson) {
+    if (
+      (rawJson.startsWith("'") && rawJson.endsWith("'")) ||
+      (rawJson.startsWith('"') && rawJson.endsWith('"') && rawJson.includes('\\"'))
+    ) {
+      rawJson = rawJson.slice(1, -1).trim();
+    }
     try {
       const parsed = JSON.parse(rawJson);
       return parseServiceAccountObject(parsed, "FIREBASE_SERVICE_ACCOUNT_JSON", fallbackProjectId);
@@ -627,7 +633,7 @@ export function resolveFirebaseAdminServiceAccount(
       throw new AuthServiceError(
         503,
         "AUTH_CONFIG_MISSING",
-        "Unable to parse FIREBASE_SERVICE_ACCOUNT_JSON. Ensure it is valid JSON."
+        "Unable to parse FIREBASE_SERVICE_ACCOUNT_JSON. Ensure it is valid JSON (or use FIREBASE_SERVICE_ACCOUNT_BASE64)."
       );
     }
   }
@@ -742,6 +748,12 @@ export function getOrInitFirebaseAdmin(options?: {
         projectId: explicitServiceAccount.projectId || projectId,
         credential: cert(explicitServiceAccount)
       });
+    } else if (process.env.VERCEL && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+      throw new AuthServiceError(
+        503,
+        "AUTH_CONFIG_MISSING",
+        "Firebase Admin credentials are not configured on Vercel. Add FIREBASE_SERVICE_ACCOUNT_BASE64 (or FIREBASE_SERVICE_ACCOUNT_JSON) and AUTH_PIN_PEPPER in Vercel Environment Variables."
+      );
     } else {
       app = initializeApp({
         projectId,
