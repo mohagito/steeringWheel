@@ -10,7 +10,7 @@ import {
   ParsedZdfReturnDocument, 
   ParsedZdfReturnItem 
 } from "../services/returnZdfPdfParser";
-import { executeProtectedStockOperation, assertInvoiceNumberNotDuplicate } from "../services/protectionLayer";
+import { executeProtectedStockOperation, assertInvoiceNumberNotDuplicate, cleanDocData } from "../services/protectionLayer";
 import { doc } from "firebase/firestore";
 import { db } from "../firebase";
 import { getMoroccoTodayDateString } from "../utils/timeUtils";
@@ -248,34 +248,42 @@ export default function ReturnZdfModal({
         transactions,
         additionalWrites: (transaction, timestamp) => {
           // Record incoming return invoice in invoices collection for complete traceability in Invoices workspace (never in deliveries)
-          const invoiceDocId = `inv-zdf-${cleanContainer}-${deliveryId}`;
+          const safeContainerSlug =
+            cleanContainer
+              .replace(/[^A-Z0-9_.-]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 60) || "CONTAINER";
+          const invoiceDocId = `inv-zdf-${safeContainerSlug}-${deliveryId}`.slice(0, 120);
           const invRef = doc(db, "invoices", invoiceDocId);
-          transaction.set(invRef, {
-            id: invoiceDocId,
-            invoiceNumber: cleanContainer,
-            operator: operatorName,
-            operatorId: currentUser?.id || "operator",
-            createdAt: timestamp,
-            status: "approved",
-            approvedAt: timestamp,
-            approvedBy: operatorName,
-            totalBoxes: includedItems.length,
-            totalQuantity: totalIncludedPcs,
-            notes: `RETURN ZF [${category}] -> ${targetStock}${note ? ` - ${note}` : ""}`,
-            sourceType: category === "RED_CAGE" ? "RETURN_ZDF_RED_CAGE" : "RETURN_ZDF_PRECOSIDO",
-            targetStock,
-            origin: "ZDF",
-            items: includedItems.map((it, i) => ({
-              id: `box-${deliveryId}-${i + 1}`,
-              reference: it.meshReference.trim().toUpperCase(),
-              quantity: it.quantity,
-              scannedAt: timestamp,
-              boxBarcode: cleanContainer,
-              destinationStock: targetStock,
-              description: it.description || (it.docReference ? `${it.docReference} -> ${it.meshReference}` : ""),
-              notes: `RETURN ZF [${category}] (${it.docReference} -> ${it.meshReference})`
-            }))
-          });
+          transaction.set(
+            invRef,
+            cleanDocData({
+              id: invoiceDocId,
+              invoiceNumber: cleanContainer,
+              operator: operatorName,
+              operatorId: currentUser?.id || "operator",
+              createdAt: timestamp,
+              status: "approved",
+              approvedAt: timestamp,
+              approvedBy: operatorName,
+              totalBoxes: includedItems.length,
+              totalQuantity: totalIncludedPcs,
+              notes: `RETURN ZF [${category}] -> ${targetStock}${note ? ` - ${note}` : ""}`,
+              sourceType: category === "RED_CAGE" ? "RETURN_ZDF_RED_CAGE" : "RETURN_ZDF_PRECOSIDO",
+              targetStock,
+              origin: "ZDF",
+              items: includedItems.map((it, i) => ({
+                id: `box-${deliveryId}-${i + 1}`,
+                reference: it.meshReference.trim().toUpperCase(),
+                quantity: it.quantity,
+                scannedAt: timestamp,
+                boxBarcode: cleanContainer,
+                destinationStock: targetStock,
+                description: it.description || (it.docReference ? `${it.docReference} -> ${it.meshReference}` : ""),
+                notes: `RETURN ZF [${category}] (${it.docReference} -> ${it.meshReference})`
+              }))
+            })
+          );
         }
       });
 

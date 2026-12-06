@@ -81,8 +81,8 @@ export async function getPdfFromLocalDb(invoiceNumber: string): Promise<string |
  * Normalizes an invoice ID for Firestore document key.
  */
 export function getInvoiceDocId(invoiceNumber: string): string {
-  const clean = invoiceNumber.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, "_");
-  return `INV_${clean}`;
+  const clean = invoiceNumber.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, "_").replace(/^_+|_+$/g, "") || "DOC";
+  return `INV_${clean}`.slice(0, 120);
 }
 
 /**

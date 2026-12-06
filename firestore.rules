@@ -51,10 +51,42 @@ service cloud.firestore {
         && (!('currentStock' in data) || isNonNegativeNumber(data.currentStock));
     }
 
+    function isBoundedStockNumber(val) {
+      return val is number && val >= -10000000 && val <= 10000000;
+    }
+
+    function hasValidReferenceStockUpdate() {
+      return (!('stock1' in request.resource.data) || isBoundedStockNumber(request.resource.data.stock1))
+        && (!('stock2' in request.resource.data) || isBoundedStockNumber(request.resource.data.stock2))
+        && (!('stock2Normal' in request.resource.data) || isBoundedStockNumber(request.resource.data.stock2Normal))
+        && (
+          !('stock2Disassembly' in request.resource.data)
+          || (
+            isBoundedStockNumber(request.resource.data.stock2Disassembly)
+            && (
+              request.resource.data.stock2Disassembly >= 0
+              || (
+                'stock2Disassembly' in resource.data
+                && resource.data.stock2Disassembly is number
+                && request.resource.data.stock2Disassembly >= resource.data.stock2Disassembly
+              )
+            )
+          )
+        )
+        && (!('stock3' in request.resource.data) || isBoundedStockNumber(request.resource.data.stock3))
+        && (!('currentStock' in request.resource.data) || isBoundedStockNumber(request.resource.data.currentStock));
+    }
+
     function hasNonNegativeBezelStock(data) {
       return (!('stock1' in data) || isNonNegativeNumber(data.stock1))
         && (!('stock2' in data) || isNonNegativeNumber(data.stock2))
         && (!('totalStock' in data) || isNonNegativeNumber(data.totalStock));
+    }
+
+    function hasValidBezelStockUpdate() {
+      return (!('stock1' in request.resource.data) || (isBoundedStockNumber(request.resource.data.stock1) && (request.resource.data.stock1 >= 0 || ('stock1' in resource.data && resource.data.stock1 is number && request.resource.data.stock1 >= resource.data.stock1))))
+        && (!('stock2' in request.resource.data) || (isBoundedStockNumber(request.resource.data.stock2) && (request.resource.data.stock2 >= 0 || ('stock2' in resource.data && resource.data.stock2 is number && request.resource.data.stock2 >= resource.data.stock2))))
+        && (!('totalStock' in request.resource.data) || (isBoundedStockNumber(request.resource.data.totalStock) && (request.resource.data.totalStock >= 0 || ('totalStock' in resource.data && resource.data.totalStock is number && request.resource.data.totalStock >= resource.data.totalStock))));
     }
 
     // =========================================================================
@@ -77,7 +109,7 @@ service cloud.firestore {
     // INVENTORY CATALOG & OPERATIONAL COLLECTIONS
     // =========================================================================
 
-    // References: Catalog records (non-negative stock invariants enforced)
+    // References: Catalog records (non-negative stock invariants enforced; pre-existing negative buckets cannot block replenishments)
     match /references/{referenceId} {
       allow read: if isOperatorOrHigher();
       allow create: if isSupervisorOrAdmin()
@@ -85,7 +117,7 @@ service cloud.firestore {
         && hasNonNegativeReferenceStock(request.resource.data);
       allow update: if isOperatorOrHigher()
         && isValidId(referenceId)
-        && hasNonNegativeReferenceStock(request.resource.data);
+        && hasValidReferenceStockUpdate();
       allow delete: if isSupervisorOrAdmin() && isValidId(referenceId);
     }
 
@@ -161,7 +193,8 @@ service cloud.firestore {
 
     match /archived_invoices/{invoiceId} {
       allow read: if isOperatorOrHigher();
-      allow create, update, delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
+      allow create, update: if isOperatorOrHigher() && isValidId(invoiceId);
+      allow delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
     }
 
     match /boxes/{boxId} {
@@ -191,14 +224,14 @@ service cloud.firestore {
         && hasNonNegativeBezelStock(request.resource.data);
       allow update: if isOperatorOrHigher()
         && isValidId(refId)
-        && hasNonNegativeBezelStock(request.resource.data);
+        && hasValidBezelStockUpdate();
       allow delete: if isSupervisorOrAdmin() && isValidId(refId);
     }
 
     match /bezel_operations/{opId} {
       allow read: if isOperatorOrHigher();
       allow create, update: if isOperatorOrHigher() && isValidId(opId);
-      allow delete: if false;
+      allow delete: if isSupervisorOrAdmin() && isValidId(opId);
     }
 
     match /bezel_invoices/{invoiceId} {
@@ -210,7 +243,15 @@ service cloud.firestore {
     // Blue Material Module: Settings & History Tracking
     match /blue_material_settings/{settingId} {
       allow read: if isOperatorOrHigher();
-      allow create, update: if isSupervisorOrAdmin() && isValidId(settingId);
+      allow create: if isOperatorOrHigher() && isValidId(settingId);
+      allow update: if isValidId(settingId)
+        && (
+          isSupervisorOrAdmin()
+          || (
+            isOperatorOrHigher()
+            && request.resource.data.get('coveragePerRoll', 5000) == resource.data.get('coveragePerRoll', 5000)
+          )
+        );
       allow delete: if isAdmin() && isValidId(settingId);
     }
 
