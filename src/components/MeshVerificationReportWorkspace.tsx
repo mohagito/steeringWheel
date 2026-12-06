@@ -21,7 +21,8 @@ import {
   X,
   ChevronLeft,
   ChevronRight,
-  CheckCircle2
+  CheckCircle2,
+  Trash2
 } from "lucide-react";
 import Swal from "sweetalert2";
 import {
@@ -38,7 +39,8 @@ import {
   recoverPartialMeshExcelStockPosting,
   editPendingMeshExcelReferenceQuantity,
   editPostedMeshExcelReferenceQuantity,
-  approveAndPostMeshExcelInvoice
+  approveAndPostMeshExcelInvoice,
+  deleteMeshExcelInvoiceWithoutStockImpact
 } from "../services/meshExcelWorkflowService";
 import { formatSystemDateTime, getMoroccoTodayDateString } from "../utils/timeUtils";
 import {
@@ -139,15 +141,19 @@ function getLineStatusDisplay(
 interface InvoiceReportRowProps {
   rep: ComputedInvoiceReport;
   isDownloadingPdf: boolean;
+  isDeleting: boolean;
   onOpenReport: (invoiceId: string) => void;
   onDownloadPdf: (rep: ComputedInvoiceReport) => void;
+  onDelete: (rep: ComputedInvoiceReport) => void;
 }
 
 const InvoiceReportRow = memo(function InvoiceReportRow({
   rep,
   isDownloadingPdf,
+  isDeleting,
   onOpenReport,
-  onDownloadPdf
+  onDownloadPdf,
+  onDelete
 }: InvoiceReportRowProps) {
   const status = getInvoiceStatusDisplay(rep);
   const diffColor = !rep.hasVerifiedAttempt
@@ -284,6 +290,15 @@ const InvoiceReportRow = memo(function InvoiceReportRow({
           >
             <FileDown className="w-3.5 h-3.5" />
             <span>{isDownloadingPdf ? "…" : "PDF"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onDelete(rep)}
+            disabled={isDeleting}
+            className="px-2 py-1 text-xs font-medium text-rose-600 hover:text-rose-700 border border-rose-200 hover:border-rose-300 hover:bg-rose-50 rounded-md inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+            title={`Delete invoice ${rep.pub.invoiceNumber} without affecting stock`}
+          >
+            <Trash2 className="w-3.5 h-3.5" />
           </button>
         </div>
       </td>
@@ -439,6 +454,7 @@ export default function MeshVerificationReportWorkspace({
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [editingRefKey, setEditingRefKey] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Differential cache & in-flight deduplication refs to eliminate redundant N+1 Firestore reads
   const fetchedSignaturesRef = useRef<Record<string, string>>({});
@@ -902,6 +918,69 @@ export default function MeshVerificationReportWorkspace({
     [selectedReport, handleEditLineQuantity]
   );
 
+  const handleDeleteReportInvoice = useCallback(
+    async (rep: ComputedInvoiceReport) => {
+      if (!isManagerOrSupervisor || deletingId) return;
+
+      const safeInvNum = escapeHtml(rep.pub.invoiceNumber);
+      const safeSupplier = escapeHtml(rep.pub.supplier || "—");
+      const safeDate = escapeHtml(rep.pub.invoiceDate || "—");
+
+      const confirmRes = await Swal.fire({
+        icon: "warning",
+        title: `Delete Invoice ${safeInvNum}?`,
+        html: `
+          <div style="text-align:left;font-size:12px;color:#334155;line-height:1.6;">
+            <div style="padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-family:monospace;">
+              <div><strong>Invoice:</strong> ${safeInvNum}</div>
+              <div><strong>Supplier:</strong> ${safeSupplier}</div>
+              <div><strong>Worksheet Date:</strong> ${safeDate}</div>
+            </div>
+          </div>
+        `,
+        showCancelButton: true,
+        confirmButtonColor: "#dc2626",
+        cancelButtonColor: "#64748b",
+        confirmButtonText: "Delete Invoice (Keep Stock Unchanged)",
+        cancelButtonText: "Cancel"
+      });
+
+      if (!confirmRes.isConfirmed) return;
+
+      setDeletingId(rep.pub.id);
+      try {
+        await deleteMeshExcelInvoiceWithoutStockImpact({
+          invoiceId: rep.pub.id,
+          actingUser: currentUser
+        });
+        if (selectedInvoiceId === rep.pub.id) {
+          setSelectedInvoiceId(null);
+        }
+        delete fetchedSignaturesRef.current[rep.pub.id];
+        setPrivateMap((prev) => {
+          const next = { ...prev };
+          delete next[rep.pub.id];
+          return next;
+        });
+        Swal.fire({
+          icon: "success",
+          title: "Invoice Deleted",
+          text: `Invoice ${rep.pub.invoiceNumber} was deleted. Stock 1, Stock 2, and Stock 3 were NOT affected.`,
+          confirmButtonColor: "#059669"
+        });
+      } catch (err: any) {
+        Swal.fire({
+          icon: "error",
+          title: "Delete Failed",
+          text: err?.message || "Could not delete this Mesh Excel invoice."
+        });
+      } finally {
+        setDeletingId(null);
+      }
+    },
+    [isManagerOrSupervisor, deletingId, currentUser, selectedInvoiceId]
+  );
+
   if (!isManagerOrSupervisor) {
     return (
       <div className="p-8 bg-white border border-slate-200 rounded-lg text-center space-y-2">
@@ -1005,6 +1084,16 @@ export default function MeshVerificationReportWorkspace({
             >
               <Printer className="w-3.5 h-3.5" />
               <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDeleteReportInvoice(selectedReport)}
+              disabled={deletingId === pub.id}
+              title={`Delete invoice ${pub.invoiceNumber} without affecting stock`}
+              className="px-3 py-1.5 bg-white hover:bg-rose-50 border border-rose-200 hover:border-rose-300 text-rose-600 hover:text-rose-700 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{deletingId === pub.id ? "Deleting…" : "Delete"}</span>
             </button>
           </div>
         </div>
@@ -1697,8 +1786,10 @@ export default function MeshVerificationReportWorkspace({
                       key={rep.pub.id}
                       rep={rep}
                       isDownloadingPdf={downloadingPdfId === rep.pub.id}
+                      isDeleting={deletingId === rep.pub.id}
                       onOpenReport={handleOpenReport}
                       onDownloadPdf={handleDownloadInvoicePdf}
+                      onDelete={handleDeleteReportInvoice}
                     />
                   ))}
                 </tbody>

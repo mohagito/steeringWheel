@@ -38,6 +38,7 @@ import {
   validateQuantity
 } from "./protectionLayer";
 import { compareTimestampsDesc, normalizeDocTimestamps } from "../utils/timeUtils";
+import { isMeshOrSoftMaterialType } from "./meshExcelParser";
 
 /**
  * Local session/role guards that only log protection incidents to Firestore when running against
@@ -98,6 +99,7 @@ const inFlightImportLocks = new Set<string>();
 const inFlightApprovalLocks = new Set<string>();
 const inFlightEmailLocks = new Set<string>();
 const inFlightPostScanEditLocks = new Set<string>();
+const inFlightDeleteLocks = new Set<string>();
 
 /**
  * Normalizes invoice number / supplier for deterministic duplicate detection keys.
@@ -187,6 +189,7 @@ export function assertPublicInvoiceIsBlind(docData: Record<string, any>): void {
 export interface MeshWorkflowTransaction {
   get(collectionName: string, docId: string): Promise<Record<string, any> | null>;
   set(collectionName: string, docId: string, data: Record<string, any>, options?: { merge?: boolean }): void;
+  delete?(collectionName: string, docId: string): void;
 }
 
 export interface MeshWorkflowStoreAdapter {
@@ -246,6 +249,10 @@ export function createLiveFirestoreAdapter(firestoreDb: Firestore = db): MeshWor
             } else {
               fsTx.set(ref, cleanDocData(data));
             }
+          },
+          delete(collectionName, docId) {
+            const ref = doc(firestoreDb, collectionName, docId);
+            fsTx.delete(ref);
           }
         };
         return fn(wrapped);
@@ -485,9 +492,9 @@ export async function confirmAndPostMeshExcelInvoice(
           );
         }
         const refData = refSnap as unknown as Reference;
-        if ((refData.materialType || "").trim().toLowerCase() !== "mesh") {
+        if (!isMeshOrSoftMaterialType(refData.materialType)) {
           throw new Error(
-            `NON_MESH_REFERENCE_BLOCKED: Reference "${line.reference}" has materialType "${refData.materialType}" and cannot be imported as Mesh.`
+            `NON_MESH_REFERENCE_BLOCKED: Reference "${line.reference}" has materialType "${refData.materialType}" and cannot be imported as Mesh/Soft.`
           );
         }
       }
@@ -1261,9 +1268,9 @@ async function executeIdempotentPerRefStock1Posting(params: {
           );
         }
         const refData = refSnap as unknown as Reference;
-        if ((refData.materialType || "").trim().toLowerCase() !== "mesh") {
+        if (!isMeshOrSoftMaterialType(refData.materialType)) {
           throw new Error(
-            `NON_MESH_REFERENCE_BLOCKED: Reference "${refCode}" (${refData.materialType}) is not a Mesh reference.`
+            `NON_MESH_REFERENCE_BLOCKED: Reference "${refCode}" (${refData.materialType}) is not a Mesh/Soft reference.`
           );
         }
 
@@ -1665,9 +1672,9 @@ export async function validateOperatorAndPostStock1(
           );
         }
         const refData = refSnap as unknown as Reference;
-        if ((refData.materialType || "").trim().toLowerCase() !== "mesh") {
+        if (!isMeshOrSoftMaterialType(refData.materialType)) {
           throw new Error(
-            `NON_MESH_REFERENCE_BLOCKED: Scanned reference "${agg.reference}" (${refData.materialType}) is not a Mesh reference and cannot be posted to Mesh Stock 1.`
+            `NON_MESH_REFERENCE_BLOCKED: Scanned reference "${agg.reference}" (${refData.materialType}) is not a Mesh/Soft reference and cannot be posted to Stock 1.`
           );
         }
         scannedRefsCatalog.push(refData);
@@ -2083,9 +2090,9 @@ export async function approveAndPostMeshExcelInvoice(
           );
         }
         const refData = refSnap as unknown as Reference;
-        if ((refData.materialType || "").trim().toLowerCase() !== "mesh") {
+        if (!isMeshOrSoftMaterialType(refData.materialType)) {
           throw new Error(
-            `NON_MESH_REFERENCE_BLOCKED: Reference "${line.reference}" (${refData.materialType}) is not a Mesh reference and cannot enter Mesh Stock 1.`
+            `NON_MESH_REFERENCE_BLOCKED: Reference "${line.reference}" (${refData.materialType}) is not a Mesh/Soft reference and cannot enter Stock 1.`
           );
         }
         const stock1Before = typeof refData.stock1 === "number" ? refData.stock1 : 0;
@@ -2441,9 +2448,9 @@ export async function editPendingMeshExcelReferenceQuantity(
         throw new Error(`Reference "${refCode}" not found in master stock catalog.`);
       }
       const existingRef = refRaw as Reference;
-      if ((existingRef.materialType || "").trim().toLowerCase() !== "mesh") {
+      if (!isMeshOrSoftMaterialType(existingRef.materialType)) {
         throw new Error(
-          `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh reference and cannot be edited from Mesh invoices.`
+          `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh/Soft reference and cannot be edited from Mesh invoices.`
         );
       }
 
@@ -2652,9 +2659,9 @@ export async function editPostedMeshExcelReferenceQuantity(
         throw new Error(`Reference "${refCode}" not found in master stock catalog.`);
       }
       const existingRef = refRaw as Reference;
-      if ((existingRef.materialType || "").trim().toLowerCase() !== "mesh") {
+      if (!isMeshOrSoftMaterialType(existingRef.materialType)) {
         throw new Error(
-          `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh reference and cannot be edited from Mesh invoices.`
+          `NON_MESH_BLOCKED: Reference "${refCode}" is not a Mesh/Soft reference and cannot be edited from Mesh invoices.`
         );
       }
 
@@ -2834,6 +2841,172 @@ export async function editPostedMeshExcelReferenceQuantity(
     });
   } finally {
     inFlightPostScanEditLocks.delete(lockKey);
+  }
+}
+
+export interface DeleteMeshExcelInvoiceResult {
+  invoiceId: string;
+  invoiceNumber: string;
+  deletedLockCount: number;
+}
+
+const VALID_FIRESTORE_DOC_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+/**
+ * MANAGER / ADMIN ONLY — Delete a Mesh Excel Invoice WITHOUT Affecting Any Stock:
+ *
+ * CRITICAL GUARANTEES:
+ * 1. Strictly Manager/Supervisor/Admin only (`guardManagerOrAdmin` + Firestore rules).
+ * 2. ZERO STOCK IMPACT: NEVER reads or writes `references` — Stock 1, Stock 2, Stock 3, and
+ *    `currentStock` remain 100% untouched (safe for removing trial invoices after physical inventory).
+ * 3. Atomically removes:
+ *    - `mesh_excel_invoices/{invoiceId}`
+ *    - `mesh_excel_invoices_private/{invoiceId}`
+ *    - All deduplication and idempotency locks owned by this invoice in `mesh_excel_post_locks`
+ *      (`inv__`, `invnum__`, `fp__`, `stock_post__`, `stock_ref__`, `edit_req__`) so the same
+ *      invoice number or Excel file can be cleanly re-imported later if needed.
+ * 4. Historical `transactions` remain untouched to preserve immutable ledger rules.
+ */
+export async function deleteMeshExcelInvoiceWithoutStockImpact(
+  params: {
+    invoiceId: string;
+    actingUser: User;
+  },
+  store?: MeshWorkflowStoreAdapter
+): Promise<DeleteMeshExcelInvoiceResult> {
+  const isLiveStore = !store;
+  const activeStore = store || createLiveFirestoreAdapter();
+  const session = guardSession(params.actingUser, isLiveStore);
+  guardManagerOrAdmin("MESH_EXCEL_DELETE_NO_STOCK_IMPACT", session.role, session.fullName, isLiveStore);
+
+  const cleanInvoiceId = (params.invoiceId || "").trim();
+  if (!cleanInvoiceId || !VALID_FIRESTORE_DOC_ID_RE.test(cleanInvoiceId)) {
+    throw new Error("A valid Mesh Excel invoice ID is required for deletion.");
+  }
+
+  if (inFlightDeleteLocks.has(cleanInvoiceId)) {
+    throw new Error("Deletion is already in progress for this invoice.");
+  }
+  inFlightDeleteLocks.add(cleanInvoiceId);
+
+  try {
+    return await activeStore.runTransaction(async (tx) => {
+      if (!tx.delete) {
+        throw new Error("Transaction store adapter does not support document deletion.");
+      }
+
+      // 1. Read public & private invoice docs first (Firestore requires all reads before writes)
+      const [pubRaw, privRaw] = await Promise.all([
+        tx.get(MESH_EXCEL_PUBLIC_COLLECTION, cleanInvoiceId),
+        tx.get(MESH_EXCEL_PRIVATE_COLLECTION, cleanInvoiceId)
+      ]);
+
+      if (!pubRaw && !privRaw) {
+        throw new Error("Mesh Excel invoice record was not found or has already been deleted.");
+      }
+
+      const pub = pubRaw as unknown as MeshExcelInvoicePublic | null;
+      const priv = privRaw as unknown as MeshExcelInvoicePrivate | null;
+
+      const invoiceNumber = String(pub?.invoiceNumber || priv?.invoiceNumber || "").trim();
+      const supplier = String(pub?.supplier || priv?.supplier || "").trim();
+      const fileFingerprint = String(pub?.fileFingerprint || priv?.fileFingerprint || "").trim();
+
+      // 2. Read shared import locks so we ONLY delete locks actually owned by this invoiceId
+      const sharedLockIds = new Set<string>();
+      if (invoiceNumber) {
+        const invSupId = buildInvoiceSupplierLockId(supplier, invoiceNumber);
+        const invNumId = buildInvoiceNumberOnlyLockId(invoiceNumber);
+        if (VALID_FIRESTORE_DOC_ID_RE.test(invSupId)) sharedLockIds.add(invSupId);
+        if (VALID_FIRESTORE_DOC_ID_RE.test(invNumId)) sharedLockIds.add(invNumId);
+      }
+      if (fileFingerprint) {
+        const fpId = buildFileFingerprintLockId(fileFingerprint);
+        if (VALID_FIRESTORE_DOC_ID_RE.test(fpId)) sharedLockIds.add(fpId);
+      }
+
+      const sharedLockList = Array.from(sharedLockIds);
+      const sharedLockDocs = await Promise.all(
+        sharedLockList.map((lockId) => tx.get(MESH_EXCEL_LOCK_COLLECTION, lockId))
+      );
+
+      // 3. Collect all lock IDs owned strictly by this invoice
+      const lockIdsToDelete = new Set<string>();
+
+      sharedLockList.forEach((lockId, idx) => {
+        const lockDoc = sharedLockDocs[idx];
+        if (lockDoc && (!lockDoc.invoiceId || lockDoc.invoiceId === cleanInvoiceId)) {
+          lockIdsToDelete.add(lockId);
+        }
+      });
+
+      const approvalLockId = buildStockApprovalLockId(cleanInvoiceId);
+      if (VALID_FIRESTORE_DOC_ID_RE.test(approvalLockId)) {
+        lockIdsToDelete.add(approvalLockId);
+      }
+      if (
+        pub?.stockPostingId &&
+        pub.stockPostingId.includes(cleanInvoiceId) &&
+        VALID_FIRESTORE_DOC_ID_RE.test(pub.stockPostingId)
+      ) {
+        lockIdsToDelete.add(pub.stockPostingId);
+      }
+
+      // Collect every reference code mentioned on public or private doc to clear per-ref locks
+      const refCodes = new Set<string>();
+      const addRef = (code?: string | null) => {
+        const clean = String(code || "").trim().toUpperCase();
+        if (clean) refCodes.add(clean);
+      };
+
+      (pub?.postedReferenceCodes || []).forEach(addRef);
+      Object.keys(pub?.adjustedReferenceTotals || {}).forEach(addRef);
+      (pub?.latestVerification?.aggregatedByReference || []).forEach((a) => addRef(a.reference));
+      (pub?.latestVerification?.items || []).forEach((it) => addRef(it.reference));
+      (pub?.verificationAttempts || []).forEach((att) => {
+        (att.aggregatedByReference || []).forEach((a) => addRef(a.reference));
+        (att.items || []).forEach((it) => addRef(it.reference));
+      });
+      (priv?.expectedLines || []).forEach((l) => addRef(l.reference));
+      (priv?.approvedLines || []).forEach((l) => addRef(l.reference));
+      (priv?.postedReferences || []).forEach((p) => addRef(p.reference));
+
+      refCodes.forEach((refCode) => {
+        const refLockId = buildStockRefPostLockId(cleanInvoiceId, refCode);
+        if (VALID_FIRESTORE_DOC_ID_RE.test(refLockId)) {
+          lockIdsToDelete.add(refLockId);
+        }
+      });
+
+      // Collect any Manager post-scan edit idempotency locks
+      (pub?.postScanAdjustments || []).forEach((adj) => {
+        if (adj?.requestId) {
+          const editLockId = buildPostScanEditLockId(cleanInvoiceId, adj.requestId);
+          if (VALID_FIRESTORE_DOC_ID_RE.test(editLockId)) {
+            lockIdsToDelete.add(editLockId);
+          }
+        }
+      });
+
+      // 4. Atomic deletes (ZERO reads/writes to `references` — stock is 100% untouched)
+      if (pubRaw) {
+        tx.delete(MESH_EXCEL_PUBLIC_COLLECTION, cleanInvoiceId);
+      }
+      if (privRaw) {
+        tx.delete(MESH_EXCEL_PRIVATE_COLLECTION, cleanInvoiceId);
+      }
+      lockIdsToDelete.forEach((lockId) => {
+        tx.delete(MESH_EXCEL_LOCK_COLLECTION, lockId);
+      });
+
+      return {
+        invoiceId: cleanInvoiceId,
+        invoiceNumber: invoiceNumber || cleanInvoiceId,
+        deletedLockCount: lockIdsToDelete.size
+      };
+    });
+  } finally {
+    inFlightDeleteLocks.delete(cleanInvoiceId);
   }
 }
 

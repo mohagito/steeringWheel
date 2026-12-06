@@ -1,4 +1,5 @@
 import { Reference, MeshExcelVerificationItem } from "../types";
+import { isMeshOrSoftMaterialType } from "./meshExcelParser";
 
 /**
  * Pure Scan-Only Barcode Validation & Parsing Engine for Operator Blind Verification.
@@ -308,11 +309,11 @@ export function parseBlindScanPayload(params: {
     }
 
     if (matchedRef && parsedQty !== null) {
-      if ((matchedRef.match.materialType || "").trim().toLowerCase() !== "mesh") {
+      if (!isMeshOrSoftMaterialType(matchedRef.match.materialType)) {
         return {
           kind: "error",
           rawBarcode,
-          error: `Scanned reference "${matchedRef.match.code}" (${matchedRef.match.materialType || "Non-Mesh"}) is not a Mesh reference.`,
+          error: `Scanned reference "${matchedRef.match.code}" (${matchedRef.match.materialType || "Non-Mesh"}) is not a Mesh/Soft reference.`,
           errorType: "NON_MESH_REFERENCE"
         };
       }
@@ -355,11 +356,11 @@ export function parseBlindScanPayload(params: {
         errorType: "INVALID_BARCODE"
       };
     }
-    if ((refCandidate.match.materialType || "").trim().toLowerCase() !== "mesh") {
+    if (!isMeshOrSoftMaterialType(refCandidate.match.materialType)) {
       return {
         kind: "error",
         rawBarcode,
-        error: `Scanned reference "${refCandidate.match.code}" (${refCandidate.match.materialType || "Non-Mesh"}) is not a Mesh reference.`,
+        error: `Scanned reference "${refCandidate.match.code}" (${refCandidate.match.materialType || "Non-Mesh"}) is not a Mesh/Soft reference.`,
         errorType: "NON_MESH_REFERENCE"
       };
     }
@@ -404,11 +405,11 @@ export function parseBlindScanPayload(params: {
     // Check if operator scanned a different Reference barcode instead of Quantity
     const newRefRes = resolveCatalogReference(rawBarcode, params.references);
     if (newRefRes) {
-      if ((newRefRes.match.materialType || "").trim().toLowerCase() !== "mesh") {
+      if (!isMeshOrSoftMaterialType(newRefRes.match.materialType)) {
         return {
           kind: "error",
           rawBarcode,
-          error: `Scanned reference "${newRefRes.match.code}" (${newRefRes.match.materialType || "Non-Mesh"}) is not a Mesh reference.`,
+          error: `Scanned reference "${newRefRes.match.code}" (${newRefRes.match.materialType || "Non-Mesh"}) is not a Mesh/Soft reference.`,
           errorType: "NON_MESH_REFERENCE"
         };
       }
@@ -442,11 +443,11 @@ export function parseBlindScanPayload(params: {
     };
   }
 
-  if ((refRes.match.materialType || "").trim().toLowerCase() !== "mesh") {
+  if (!isMeshOrSoftMaterialType(refRes.match.materialType)) {
     return {
       kind: "error",
       rawBarcode,
-      error: `Scanned reference "${refRes.match.code}" (${refRes.match.materialType || "Non-Mesh"}) is not a Mesh reference.`,
+      error: `Scanned reference "${refRes.match.code}" (${refRes.match.materialType || "Non-Mesh"}) is not a Mesh/Soft reference.`,
       errorType: "NON_MESH_REFERENCE"
     };
   }

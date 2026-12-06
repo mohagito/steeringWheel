@@ -361,8 +361,8 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/mesh_excel_post_locks/$('stock_post__' + invoiceId)))
         );
 
-      // Preserve immutable audit trail
-      allow delete: if false;
+      // Managers/Supervisors may delete trial or obsolete Mesh Excel invoices (zero stock impact)
+      allow delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
     }
 
     // 2. Immutable Expected Excel Mesh Lines & Stock 1 Posting Audit
@@ -397,10 +397,10 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isSupervisorOrAdmin() && isValidId(invoiceId);
     }
 
-    // 3. Atomic Import, Per-Reference Stock 1 Post, Final Invoice Post & Manager Post-Scan Edit Locks (create-only, strictly immutable)
+    // 3. Atomic Import, Per-Reference Stock 1 Post, Final Invoice Post & Manager Post-Scan Edit Locks
     match /mesh_excel_post_locks/{lockId} {
       allow get: if isOperatorOrHigher();
       allow list: if false;
@@ -422,7 +422,8 @@ service cloud.firestore {
             && request.resource.data.requestId is string
             && request.resource.data.reference is string)
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isSupervisorOrAdmin() && isValidId(lockId);
     }
 
     // Connectivity probe restricted to authenticated sessions only

@@ -33,6 +33,7 @@ import {
   recoverPartialMeshExcelStockPosting,
   reviewMeshExcelVerification,
   editPostedMeshExcelReferenceQuantity,
+  deleteMeshExcelInvoiceWithoutStockImpact,
   assertPublicInvoiceIsBlind,
   buildStockApprovalLockId,
   buildStockRefPostLockId,
@@ -86,7 +87,7 @@ class InMemoryTransactionalStore implements MeshWorkflowStoreAdapter {
 
   async runTransaction<T>(fn: (tx: MeshWorkflowTransaction) => Promise<T>): Promise<T> {
     const run = async () => {
-      const pendingWrites: { collectionName: string; docId: string; data: Record<string, any>; merge: boolean }[] = [];
+      const pendingWrites: { collectionName: string; docId: string; data?: Record<string, any>; merge: boolean; isDelete?: boolean }[] = [];
       const assertNoUndefinedDeep = (val: any, path: string): void => {
         if (val === undefined) {
           throw new Error(`Function Transaction.set() called with invalid data. Unsupported field value: undefined (${path})`);
@@ -115,6 +116,14 @@ class InMemoryTransactionalStore implements MeshWorkflowStoreAdapter {
             data: structuredClone(cleaned),
             merge: Boolean(options?.merge)
           });
+        },
+        delete: (collectionName, docId) => {
+          pendingWrites.push({
+            collectionName,
+            docId,
+            merge: false,
+            isDelete: true
+          });
         }
       };
 
@@ -137,14 +146,18 @@ class InMemoryTransactionalStore implements MeshWorkflowStoreAdapter {
       // Atomic commit after callback succeeds
       for (const w of pendingWrites) {
         let col = this.collections.get(w.collectionName);
+        if (w.isDelete) {
+          col?.delete(w.docId);
+          continue;
+        }
         if (!col) {
           col = new Map();
           this.collections.set(w.collectionName, col);
         }
         if (w.merge && col.has(w.docId)) {
-          col.set(w.docId, { ...col.get(w.docId)!, ...w.data });
+          col.set(w.docId, { ...col.get(w.docId)!, ...w.data! });
         } else {
-          col.set(w.docId, w.data);
+          col.set(w.docId, w.data!);
         }
       }
 
@@ -210,10 +223,10 @@ function buildRealSampleWorkbookBuffer(bookType: "biff8" | "xlsx"): Uint8Array {
     sheetRows.push(makeLine(m.code, m.desc, m.qty));
   }
 
-  // Known non-Mesh: Softs
-  sheetRows.push(makeLine("34340679A", "SOFT PARA CUERO SINTETICO C519", 200));
+  // Catalog Softs (also tracked in Stock 1/2/3 alongside Meshes)
+  sheetRows.push(makeLine("34340679A", "SOFT PARA CUERO SINTETICO C519", 0));
   sheetRows.push(makeLine("34340687B", "FOAM PAD SOFT B479 STLINE FOR TEP", 0));
-  sheetRows.push(makeLine("R000J610A", "SOFT-FOAM CR3 SW", 40));
+  sheetRows.push(makeLine("R000J610A", "SOFT-FOAM CR3 SW", 0));
 
   // Known non-Mesh: Bezel
   sheetRows.push(makeLine("A015E335A", "BEZEL PSA GLOSS", 50));
@@ -381,7 +394,7 @@ async function runAllTests() {
       assert.equal(parsed.matchedPositiveMeshLines.length, 1);
       assert.equal(parsed.matchedPositiveMeshLines[0].reference, "R000B630A");
       assert.equal(parsed.matchedPositiveMeshLines[0].quantity, 110);
-      assert.equal(parsed.matchedZeroMeshLines.length, 12);
+      assert.equal(parsed.matchedZeroMeshLines.length, 15);
     }
   });
 
@@ -425,29 +438,36 @@ async function runAllTests() {
     assert.ok(parsed.dateDiscrepancyWarning);
   });
 
-  await test("5. [EXCEL] Known non-Mesh items (Softs, Bezels, Steering Wheels, Leather) excluded accurately", async () => {
+  await test("5. [EXCEL] Known non-Mesh items (Bezels, Steering Wheels, Leather/Plantillas) excluded accurately while Softs are tracked", async () => {
     const { catalog } = createSeededTestStore();
     const parsed = await parseMeshExcelInvoice(
       { buffer: buildRealSampleWorkbookBuffer("xlsx"), filename: "A905220652- 27-11-2026 - JOÃO PIRES.xlsx" },
       catalog
     );
-    assert.equal(parsed.knownNonMeshRows.length, 11);
+    assert.equal(parsed.knownNonMeshRows.length, 8);
     assert.ok(parsed.matchedPositiveMeshLines.every((l) => l.reference === "R000B630A"));
   });
 
-  await test("6. [EXCEL] Unknown/ambiguous references with deceptive HEATING/MAT descriptions flagged & NOT imported as Mesh", async () => {
+  await test("6. [EXCEL] Unknown/ambiguous references with deceptive HEATING/MAT descriptions flagged & NOT imported; Bezels excluded; Softs imported", async () => {
     const { catalog } = createSeededTestStore();
     const buf = buildCustomWorkbookBuffer("Proforma EPP Natur", [
       ["Fatura:", "A100200300", "Data:", "26/11/2026"],
       ["Referencia", "Denominação", "Quantidade"],
       ["FAKE9999X", "HEATING MAT FOAM MALLA CALEFACTADA", 90],
-      ["34340679A", "SOFT HEATING FOAM PAD", 50],
+      ["A015E335A", "BEZEL PSA GLOSS", 50],
+      ["34340679A", "SOFT PARA CUERO SINTETICO C519", 50],
       ["R000B630A", "HOD PZ1D", 25]
     ]);
     const parsed = await parseMeshExcelInvoice({ buffer: buf, filename: "A100200300.xlsx" }, catalog);
     assert.equal(parsed.valid, true);
-    assert.equal(parsed.matchedPositiveMeshLines.length, 1);
-    assert.equal(parsed.matchedPositiveMeshLines[0].reference, "R000B630A");
+    assert.equal(parsed.matchedPositiveMeshLines.length, 2);
+    assert.deepEqual(
+      parsed.matchedPositiveMeshLines.map((l) => [l.reference, l.quantity]),
+      [
+        ["34340679A", 50],
+        ["R000B630A", 25]
+      ]
+    );
     assert.equal(parsed.unknownOrAmbiguousRows.length, 1);
     assert.equal(parsed.knownNonMeshRows.length, 1);
   });
@@ -725,11 +745,26 @@ async function runAllTests() {
     assert.equal(comp.rows.find((r) => r.reference === "34340681C")?.status, "unexpected");
   });
 
-  await test("19. [OPERATOR] Invalid barcode & non-Mesh reference rejected by scanner AND blocked from Stock 1 posting", async () => {
+  await test("19. [OPERATOR] Invalid barcode & non-Mesh/non-Soft (Leather) reference rejected by scanner AND blocked from Stock 1 posting", async () => {
     const { store, catalog } = createSeededTestStore();
+    const leatherRef: Reference = {
+      id: "LEATH999A",
+      code: "LEATH999A",
+      description: "LEATHER TRIM TEST",
+      materialType: "Leather",
+      currentStock: 0,
+      stock1: 0,
+      stock2: 0,
+      stock3: 0,
+      lastUpdate: new Date().toISOString(),
+      customer: "TEST"
+    };
+    const extendedCatalog = [...catalog, leatherRef];
+    store.seedDoc("references", leatherRef.id, leatherRef);
+
     const nonMesh = parseBlindScanPayload({
-      rawPayload: "34340679A",
-      references: catalog,
+      rawPayload: "LEATH999A",
+      references: extendedCatalog,
       pendingReference: null,
       existingItems: [],
       nowMs: 1000
@@ -737,9 +772,20 @@ async function runAllTests() {
     assert.equal(nonMesh.kind, "error");
     assert.equal(nonMesh.errorType, "NON_MESH_REFERENCE");
 
+    // Soft catalog items MUST be accepted by the scanner!
+    const softScan = parseBlindScanPayload({
+      rawPayload: "34340679A",
+      references: extendedCatalog,
+      pendingReference: null,
+      existingItems: [],
+      nowMs: 3000
+    });
+    assert.equal(softScan.kind, "pending_reference");
+    assert.equal(softScan.reference?.code, "34340679A");
+
     const invalid = parseBlindScanPayload({
       rawPayload: "UNKNOWN_XYZ_999",
-      references: catalog,
+      references: extendedCatalog,
       pendingReference: null,
       existingItems: [],
       nowMs: 5000
@@ -747,7 +793,7 @@ async function runAllTests() {
     assert.equal(invalid.kind, "error");
     assert.equal(invalid.errorType, "INVALID_BARCODE");
 
-    // Even if tampered items reach service layer, unknown & non-Mesh refs MUST be blocked!
+    // Even if tampered items reach service layer, unknown & non-Mesh/non-Soft refs MUST be blocked!
     const parsed = await parseMeshExcelInvoice(
       { buffer: buildRealSampleWorkbookBuffer("xlsx"), filename: "A905220652- 27-11-2026 - JOÃO PIRES.xlsx" },
       catalog
@@ -776,8 +822,8 @@ async function runAllTests() {
             invoiceId,
             actingUser: OPERATOR_USER,
             discrepancyAcknowledged: true,
-            discrepancyNote: "Testing soft ref",
-            items: [makeScannedItem("bad2", "34340679A", 10)]
+            discrepancyNote: "Testing leather ref",
+            items: [makeScannedItem("bad2", "LEATH999A", 10)]
           },
           store
         ),
@@ -1499,6 +1545,177 @@ async function runAllTests() {
       () => confirmAndPostMeshExcelInvoice({ parseResult: parsed, actingUser: MANAGER_USER }, store),
       /DUPLICATE_IMPORT_BLOCKED/
     );
+  });
+
+  await test("41. [REAL PROFORMA A905220672] Extracts BOTH R002W094A (980 Mesh) & R001L200A (304 Soft), fixes 12/2/2026 date & avoids 'Factura Proforma:' supplier", async () => {
+    const { store, catalog } = createSeededTestStore();
+    // Simulate live DB where R001L200A is classified as materialType: "Soft"
+    const liveCatalog = catalog.map((r) =>
+      r.code === "R001L200A"
+        ? { ...r, materialType: "Soft" as const, description: "SOFT-FOAM K9 MCM OVCTF" }
+        : r
+    );
+    store.seedDoc("references", "R001L200A", {
+      ...store.getSnapshot("references", "R001L200A")!,
+      materialType: "Soft",
+      description: "SOFT-FOAM K9 MCM OVCTF",
+      stock1: 100,
+      stock2: 0,
+      stock3: 0,
+      currentStock: 100
+    });
+
+    const proformaRows: any[][] = [
+      ["Template Rev.", "14/07/2026", null, null, null, null, null, null, null, null],
+      [null, "NIF: 8211067", null, null, null, null, null, null, null, null],
+      ["275016", "Cod. Fornecedor", "Factura Proforma:", "A905220672", null, "12/2/2026", "Expedido desde:", "V. NOVA CERVEIRA", "Destino", "EPP"],
+      [],
+      ["Referencia", null, "G REMESSA", "Data", "Denominação", null, "Quantidade", "Preço", "Importe", "Origem"],
+      ["34290430C", null, 2493441145, "12/2/2026", "VOL PU NO REBARBADO V316 MOM HEAT STEP2", null, 108, 25.99, 2806.56, "Portugal"],
+      ["A029M156A", null, 2493441145, "12/2/2026", "K9 MCM PEUGEOT LTH HTD PADD FOAM INJECT", null, 312, 27.15, 8471.17, "Portugal"],
+      ["R002W102A", null, 2493441145, "12/2/2026", "FOAM INJECTED TEP HEATED K9 MCM OVCTF", null, 528, 9.52, 5025.50, "Portugal"],
+      ["R002W180A", null, 2493441145, "12/2/2026", "FOAM INJECTED TEP HEAT PADD K9 MCM OVCTF", null, 264, 9.49, 2505.91, "Portugal"],
+      ["R004A549A", null, 2493441145, "12/2/2026", "SW K9 MCM PEUGEOT TEP VERSION INJECTED", null, 234, 9.61, 2248.41, "Portugal"],
+      ["R000G200B", null, 2493441145, "12/2/2026", "SW P2QO MCA FOAMED (INJECTED)", null, 70, 11.13, 779.35, "Portugal"],
+      ["34323368B", null, 2493441145, "12/2/2026", "VOL PU NO REBARBADO BJA RSA Leather +PAD", null, 156, 14.44, 2251.98, "Portugal"],
+      ["R003A499A", null, 2493441145, "12/2/2026", "SET PLANTILLAS S/PRECOSER K9 MCM PEUGEOT", null, 800, 2.61, 2088.00, "Itália"],
+      ["R003A180A", null, 2493441145, "12/2/2026", "SET PLANTILLA S/PREC CAL K9 MCM OVCTF", null, 450, 3.20, 1438.38, "Itália"],
+      ["R003W395A", null, 2493441145, "12/2/2026", "CJTO PLANT S/PREC TEP SOFT K9 MCM OVCTF", null, 800, 3.01, 2405.60, "Itália"],
+      ["A026F720A", null, 2493441145, "12/2/2026", "SET PLANT S/PREC MainstTEP1 PADD HJB PH2", null, 270, 3.08, 831.01, "Itália"],
+      ["R002W094A", null, 2493441145, "12/2/2026", "HEATING MAT HES, K9 MCM SW OVCTF", null, 980, 13.93, 13651.40, "Alemanha"],
+      [" R001L200A\u00A0", null, 2493441145, "12/2/2026", "SOFT-FOAM K9 MCM OVCTF", null, 304.00000000000006, 1.98, 601.92, "França"]
+    ];
+
+    const buf = buildCustomWorkbookBuffer("Proforma EPP Natur", proformaRows);
+    const parsed = await parseMeshExcelInvoice(
+      { buffer: buf, filename: "A905220672 03-12-2026 - TRANSREN.xlsx" },
+      liveCatalog
+    );
+
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.invoiceNumber, "A905220672");
+    assert.equal(parsed.invoiceDate, "2026-12-02");
+    assert.equal(parsed.supplier, "TRANSREN");
+    assert.notEqual(parsed.supplier, "Factura Proforma:");
+    assert.equal(parsed.matchedPositiveMeshLines.length, 2);
+    assert.deepEqual(
+      parsed.matchedPositiveMeshLines.map((l) => [l.reference, l.quantity]),
+      [
+        ["R001L200A", 304],
+        ["R002W094A", 980]
+      ]
+    );
+    assert.equal(parsed.totalPositiveMeshQuantity, 1284);
+    // All 11 PU cores & Plantillas must be cleanly classified as known non-Mesh with 0 false-alarm unknowns
+    assert.equal(parsed.knownNonMeshRows.length, 11);
+    assert.equal(parsed.unknownOrAmbiguousRows.length, 0);
+    assert.equal(parsed.invalidRows.length, 0);
+
+    // Confirm pending + operator scans BOTH R002W094A and R001L200A (Soft) + posts Stock 1 cleanly
+    const saved = await confirmAndPostMeshExcelInvoice({ parseResult: parsed, actingUser: MANAGER_USER }, store);
+    const posted = await validateOperatorAndPostStock1(
+      {
+        invoiceId: saved.invoiceId,
+        actingUser: OPERATOR_USER,
+        items: [
+          makeScannedItem("box-m1", "R002W094A", 980, "SN-M1"),
+          makeScannedItem("box-s1", "R001L200A", 152, "SN-S1"),
+          makeScannedItem("box-s2", "R001L200A", 152, "SN-S2")
+        ]
+      },
+      store
+    );
+    assert.equal(posted.approvedTotalQuantity, 1284);
+    assert.equal(store.getSnapshot("references", "R001L200A")?.stock1, 404);
+
+    // Zero-stock-impact delete removes invoice & locks WITHOUT touching Stock 1!
+    const stock1BeforeDelete = store.getSnapshot("references", "R001L200A")?.stock1;
+    const delRes = await deleteMeshExcelInvoiceWithoutStockImpact(
+      { invoiceId: saved.invoiceId, actingUser: MANAGER_USER },
+      store
+    );
+    assert.equal(delRes.invoiceNumber, "A905220672");
+    assert.equal(store.getSnapshot("references", "R001L200A")?.stock1, stock1BeforeDelete);
+    assert.equal(store.getSnapshot(MESH_EXCEL_PUBLIC_COLLECTION, saved.invoiceId), null);
+    assert.equal(store.getSnapshot(MESH_EXCEL_PRIVATE_COLLECTION, saved.invoiceId), null);
+
+    // After deletion, re-checking duplicates allows re-uploading the same invoice cleanly
+    const dupAfterDel = await checkDuplicateMeshExcelInvoice(
+      { invoiceNumber: parsed.invoiceNumber, supplier: parsed.supplier, fileFingerprint: parsed.fileFingerprint },
+      store
+    );
+    assert.equal(dupAfterDel.isDuplicate, false);
+  });
+
+  await test("42. [100% EXTRACTION HARDENING] All 18 Mesh+Soft refs, stale !ref, formula errors (#N/A != 42), and Softs-Malhas missing-catalog alert", async () => {
+    const { catalog } = createSeededTestStore();
+    const wb = XLSX.utils.book_new();
+
+    const rows: any[][] = [
+      ["Factura Proforma:", "A905220999", "06/12/2026", "Expedido desde:", "V. NOVA CERVEIRA"],
+      ["Referencia", "Denominação", "Quantidade"]
+    ];
+
+    // Add ALL 18 catalog references (14 Mesh + 4 Soft) with varied real-world Excel formatting
+    let expectedSum = 0;
+    catalog.forEach((ref, idx) => {
+      const qty = (idx + 1) * 100;
+      expectedSum += qty;
+      const codeCell =
+        idx === 0
+          ? ` ${ref.code}* `
+          : idx === 1
+            ? `${ref.code}\u00A0`
+            : ref.code;
+      const qtyCell =
+        idx === 0
+          ? `${qty} PCS`
+          : idx === 11
+            ? "1.200" // European thousands format for 1200
+            : qty;
+      rows.push([codeCell, ref.description, qtyCell]);
+    });
+
+    // Add a formula-error row (#N/A has cell.v === 42 in SheetJS!) — MUST be flagged invalid, NEVER 42 PCS!
+    const errRowIdx = rows.length;
+    rows.push(["R002W094A", "HEATING MAT FORMULA ERROR", null]);
+
+    // Add a brand-new uncataloged code that appears on Softs-Malhas sheet — MUST be flagged for Manager review!
+    rows.push(["R999NEW01A", "VOL PU TRICKY NEW CODE ON SOFTS-MALHAS", 250]);
+
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    // Inject real SheetJS formula error cell on errRowIdx, col 2 (C)
+    const errCellAddr = XLSX.utils.encode_cell({ r: errRowIdx, c: 2 });
+    ws[errCellAddr] = { t: "e", v: 42, w: "#N/A" };
+    XLSX.utils.book_append_sheet(wb, ws, "Proforma EPP Natur");
+
+    // Add Softs-Malhas sheet listing R999NEW01A so cross-check catches it
+    const smSheet = XLSX.utils.aoa_to_sheet([
+      ["Malhas Aquecimento"],
+      ["R002W094A", "HEATING MAT"],
+      ["R999NEW01A", "NEW HEATING MAT"],
+      ["Total"],
+      ["Softs"],
+      ["R001L200A", "SOFT-FOAM"]
+    ]);
+    XLSX.utils.book_append_sheet(wb, smSheet, "Softs-Malhas");
+
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const parsed = await parseMeshExcelInvoice(
+      { buffer: buf, filename: "A905220999 06-12-2026 - TRANSREN.xlsx" },
+      catalog
+    );
+
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.matchedPositiveMeshLines.length, catalog.length);
+    assert.equal(parsed.totalPositiveMeshQuantity, expectedSum);
+    // Formula error #N/A must be caught as INVALID_ROW and NEVER turned into +42 PCS!
+    assert.equal(parsed.invalidRows.length, 1);
+    assert.ok(String(parsed.invalidRows[0].rawQuantity).includes("#N/A"));
+    // R999NEW01A listed on Softs-Malhas must stay in unknownOrAmbiguousRows AND softsMalhasCrossCheck
+    assert.equal(parsed.unknownOrAmbiguousRows.length, 1);
+    assert.equal(parsed.unknownOrAmbiguousRows[0].normalizedReference, "R999NEW01A");
+    assert.ok(parsed.softsMalhasCrossCheck?.codesInSheetNotInCatalog.includes("R999NEW01A"));
   });
 
   const passedCount = results.filter((r) => r.passed).length;

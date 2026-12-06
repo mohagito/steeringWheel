@@ -15,7 +15,8 @@ import {
   RefreshCw,
   Check,
   Lock,
-  Pencil
+  Pencil,
+  Trash2
 } from "lucide-react";
 import Swal from "sweetalert2";
 import {
@@ -32,7 +33,8 @@ import {
   recoverPartialMeshExcelStockPosting,
   editPendingMeshExcelReferenceQuantity,
   editPostedMeshExcelReferenceQuantity,
-  approveAndPostMeshExcelInvoice
+  approveAndPostMeshExcelInvoice,
+  deleteMeshExcelInvoiceWithoutStockImpact
 } from "../services/meshExcelWorkflowService";
 import { escapeHtml } from "../utils/meshVerificationReportUtils";
 import { formatSystemDate, formatSystemTime } from "../utils/timeUtils";
@@ -120,6 +122,7 @@ export default function MeshExcelVerificationPanel({
   const [recoveringPartial, setRecoveringPartial] = useState(false);
   const [editingRefCode, setEditingRefCode] = useState<string | null>(null);
   const [approvingPending, setApprovingPending] = useState(false);
+  const [deletingInvoiceId, setDeletingInvoiceId] = useState<string | null>(null);
 
   const isManagerOrSupervisor =
     currentUser.role === "admin" || currentUser.role === "supervisor";
@@ -475,6 +478,63 @@ export default function MeshExcelVerificationPanel({
     }
   };
 
+  const handleDeleteExcelInvoice = async (inv: MeshExcelInvoicePublic) => {
+    if (!isManagerOrSupervisor || deletingInvoiceId) return;
+
+    const safeInvNum = escapeHtml(inv.invoiceNumber);
+    const safeSupplier = escapeHtml(inv.supplier || "—");
+    const safeDate = escapeHtml(inv.invoiceDate || "—");
+    const safeFile = escapeHtml(inv.originalFilename || "—");
+
+    const confirmRes = await Swal.fire({
+      icon: "warning",
+      title: `Delete Invoice ${safeInvNum}?`,
+      html: `
+        <div style="text-align:left;font-size:12px;color:#334155;line-height:1.6;">
+          <div style="padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-family:monospace;">
+            <div><strong>Invoice:</strong> <span style="color:#0f172a;">${safeInvNum}</span></div>
+            <div><strong>Supplier:</strong> ${safeSupplier}</div>
+            <div><strong>Worksheet Date:</strong> ${safeDate}</div>
+            <div><strong>File:</strong> ${safeFile}</div>
+          </div>
+        </div>
+      `,
+      showCancelButton: true,
+      confirmButtonColor: "#dc2626",
+      cancelButtonColor: "#64748b",
+      confirmButtonText: "Delete Invoice (Keep Stock Unchanged)",
+      cancelButtonText: "Cancel"
+    });
+
+    if (!confirmRes.isConfirmed) return;
+
+    setDeletingInvoiceId(inv.id);
+    try {
+      await deleteMeshExcelInvoiceWithoutStockImpact({
+        invoiceId: inv.id,
+        actingUser: currentUser
+      });
+      if (selectedInvoiceId === inv.id) {
+        setSelectedInvoiceId(null);
+        setPrivateDoc(null);
+      }
+      Swal.fire({
+        icon: "success",
+        title: "Invoice Deleted",
+        text: `Invoice ${inv.invoiceNumber} was deleted. Stock 1, Stock 2, and Stock 3 were NOT affected.`,
+        confirmButtonColor: "#059669"
+      });
+    } catch (err: any) {
+      Swal.fire({
+        icon: "error",
+        title: "Delete Failed",
+        text: err?.message || "Could not delete this Mesh Excel invoice."
+      });
+    } finally {
+      setDeletingInvoiceId(null);
+    }
+  };
+
   if (!isManagerOrSupervisor) return null;
 
   return (
@@ -642,18 +702,32 @@ export default function MeshExcelVerificationPanel({
                         )}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenComparison(inv)}
-                          className={`px-3 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                            inv.status === "needs_review"
-                              ? "bg-rose-600 hover:bg-rose-700 text-white"
-                              : "bg-slate-900 hover:bg-slate-700 text-white"
-                          }`}
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          <span>{inv.status === "needs_review" ? "Recover" : "Inspect"}</span>
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenComparison(inv)}
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                              inv.status === "needs_review"
+                                ? "bg-rose-600 hover:bg-rose-700 text-white"
+                                : "bg-slate-900 hover:bg-slate-700 text-white"
+                            }`}
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>{inv.status === "needs_review" ? "Recover" : "Inspect"}</span>
+                          </button>
+                          {isManagerOrSupervisor && (
+                            <button
+                              type="button"
+                              disabled={deletingInvoiceId === inv.id}
+                              onClick={() => handleDeleteExcelInvoice(inv)}
+                              title={`Delete invoice ${inv.invoiceNumber} without affecting stock`}
+                              className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 bg-white hover:bg-rose-50 text-rose-600 hover:text-rose-700 border border-rose-200 hover:border-rose-300 transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{deletingInvoiceId === inv.id ? "Deleting…" : "Delete"}</span>
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -707,13 +781,27 @@ export default function MeshExcelVerificationPanel({
                   {selectedInvoice.invoiceDate} &bull; File: {selectedInvoice.originalFilename}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedInvoiceId(null)}
-                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {isManagerOrSupervisor && (
+                  <button
+                    type="button"
+                    disabled={deletingInvoiceId === selectedInvoice.id}
+                    onClick={() => handleDeleteExcelInvoice(selectedInvoice)}
+                    title={`Delete invoice ${selectedInvoice.invoiceNumber} without affecting stock`}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingInvoiceId === selectedInvoice.id ? "Deleting…" : "Delete"}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedInvoiceId(null)}
+                  className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Modal Body */}

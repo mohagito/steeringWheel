@@ -44,6 +44,7 @@ export default function MeshExcelIncomingModal({
   const [supplierInput, setSupplierInput] = useState("");
   const [invoiceNumberInput, setInvoiceNumberInput] = useState("");
   const [ackUnknownReviewed, setAckUnknownReviewed] = useState(false);
+  const [activeTab, setActiveTab] = useState<PreviewTab>("positive");
   const [isDragging, setIsDragging] = useState(false);
   const recheckSeqRef = useRef(0);
 
@@ -64,6 +65,7 @@ export default function MeshExcelIncomingModal({
     setSupplierInput("");
     setInvoiceNumberInput("");
     setAckUnknownReviewed(false);
+    setActiveTab("positive");
     setIsParsing(false);
     setIsConfirming(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -90,6 +92,7 @@ export default function MeshExcelIncomingModal({
     setParseResult(null);
     setDuplicateCheck(null);
     setAckUnknownReviewed(false);
+    setActiveTab("positive");
 
     try {
       const buffer = await file.arrayBuffer();
@@ -158,9 +161,22 @@ export default function MeshExcelIncomingModal({
     ? parseResult.unknownOrAmbiguousRows.filter((r) => (r.quantity || 0) > 0).length
     : 0;
 
-  const requiresReviewAck =
-    Boolean(parseResult) &&
-    (unknownPositiveCount > 0 || (parseResult?.invalidRows.length || 0) > 0);
+  const nonMeshPositiveRows = useMemo(
+    () =>
+      parseResult
+        ? [...parseResult.knownNonMeshRows].sort((a, b) => (b.quantity || 0) - (a.quantity || 0))
+        : [],
+    [parseResult]
+  );
+
+  const nonMeshPositiveCount = useMemo(
+    () => nonMeshPositiveRows.filter((r) => (r.quantity || 0) > 0).length,
+    [nonMeshPositiveRows]
+  );
+
+  const flaggedTotalCount = unknownPositiveCount + (parseResult?.invalidRows.length || 0);
+
+  const requiresReviewAck = Boolean(parseResult) && flaggedTotalCount > 0;
 
   const canConfirm =
     Boolean(parseResult) &&
@@ -451,11 +467,27 @@ export default function MeshExcelIncomingModal({
                 </div>
               </div>
 
+              {/* Softs-Malhas Missing Catalog Reference Alert */}
+              {parseResult.softsMalhasCrossCheck?.sheetFound &&
+                parseResult.softsMalhasCrossCheck.codesInSheetNotInCatalog.length > 0 && (
+                  <div className="px-3.5 py-2.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-2.5 text-xs text-amber-950">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold">Workbook Cross-Check Notice:</span>{" "}
+                      The <span className="font-mono font-bold">Softs-Malhas</span> sheet lists{" "}
+                      <span className="font-mono font-bold">
+                        {parseResult.softsMalhasCrossCheck.codesInSheetNotInCatalog.join(", ")}
+                      </span>
+                      , which {parseResult.softsMalhasCrossCheck.codesInSheetNotInCatalog.length === 1 ? "is" : "are"} not in your app Mesh/Soft catalog yet. Add any new reference in <strong>Manage References</strong> first if it belongs in Stock 1.
+                    </div>
+                  </div>
+                )}
+
               {/* Preview Summary KPIs */}
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl">
                   <div className="text-[10px] font-mono font-bold text-emerald-700 uppercase">
-                    Positive Mesh Refs
+                    Positive Mesh &amp; Soft Refs
                   </div>
                   <div className="text-xl font-extrabold font-mono text-emerald-900 mt-0.5">
                     {parseResult.totalPositiveMeshRefs}
@@ -463,7 +495,7 @@ export default function MeshExcelIncomingModal({
                 </div>
                 <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl">
                   <div className="text-[10px] font-mono font-bold text-blue-700 uppercase">
-                    Expected Mesh Qty (Pending Operator Scan)
+                    Expected Qty (Pending Operator Scan)
                   </div>
                   <div className="text-xl font-extrabold font-mono text-blue-900 mt-0.5">
                     {parseResult.totalPositiveMeshQuantity.toLocaleString()} <span className="text-[11px]">PCS</span>
@@ -471,57 +503,242 @@ export default function MeshExcelIncomingModal({
                 </div>
               </div>
 
-              {/* Positive Mesh Preview Table */}
+              {/* Interactive Classification Inspection Table */}
               <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1.5 border-b border-slate-200 text-xs font-mono font-bold">
-                  <span className="px-3 py-1.5 rounded-lg bg-white text-slate-900 shadow-2xs">
-                    Positive Mesh ({parseResult.matchedPositiveMeshLines.length})
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-100 p-1.5 border-b border-slate-200 text-xs font-mono font-bold">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("positive")}
+                      className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                        activeTab === "positive"
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
+                      }`}
+                    >
+                      Matched Mesh &amp; Soft ({parseResult.matchedPositiveMeshLines.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("non_mesh")}
+                      className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                        activeTab === "non_mesh"
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
+                      }`}
+                    >
+                      Excluded Non-Mesh ({nonMeshPositiveCount > 0 ? `${nonMeshPositiveCount} qty+` : parseResult.knownNonMeshRows.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("zero")}
+                      className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                        activeTab === "zero"
+                          ? "bg-white text-slate-900 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
+                      }`}
+                    >
+                      Zero Qty ({parseResult.matchedZeroMeshLines.length})
+                    </button>
+                    {flaggedTotalCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("unknown")}
+                        className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                          activeTab === "unknown"
+                            ? "bg-amber-100 text-amber-950 shadow-2xs border border-amber-300"
+                            : "text-amber-800 hover:bg-amber-100/70"
+                        }`}
+                      >
+                        Flagged ({flaggedTotalCount})
+                      </button>
+                    )}
+                  </div>
+
+                  {flaggedTotalCount === 0 && (
+                    <span className="px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>
+                        All {parseResult.totalInvoiceLinesScanned} rows verified
+                        {parseResult.softsMalhasCrossCheck?.sheetFound &&
+                        parseResult.softsMalhasCrossCheck.codesInSheetNotInCatalog.length === 0
+                          ? " • Softs-Malhas ✓"
+                          : ""}
+                      </span>
+                    </span>
+                  )}
                 </div>
 
                 <div className="max-h-64 overflow-y-auto bg-white">
-                  {parseResult.matchedPositiveMeshLines.length > 0 ? (
-                    <table className="w-full text-left text-xs font-mono">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-500 uppercase sticky top-0">
-                        <tr>
-                          <th className="py-2.5 px-3">Mesh Reference</th>
-                          <th className="py-2.5 px-3">Description</th>
-                          <th className="py-2.5 px-3 text-center">Excel Row(s)</th>
-                          <th className="py-2.5 px-3 text-right">Current S1</th>
-                          <th className="py-2.5 px-3 text-right">Expected Qty</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {parseResult.matchedPositiveMeshLines.map((line) => {
-                          const curRef = refMap.get(line.reference.toUpperCase());
-                          const curS1 = curRef?.stock1 ?? 0;
-                          return (
-                            <tr key={line.reference} className="hover:bg-emerald-50/40">
-                              <td className="py-2.5 px-3 font-bold text-slate-900">
-                                {line.reference}
-                                {line.occurrenceCount > 1 && (
-                                  <span className="ml-1.5 px-1.5 py-0.5 text-[9px] bg-amber-100 text-amber-800 rounded">
-                                    x{line.occurrenceCount} merged
+                  {activeTab === "positive" &&
+                    (parseResult.matchedPositiveMeshLines.length > 0 ? (
+                      <table className="w-full text-left text-xs font-mono">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-500 uppercase sticky top-0">
+                          <tr>
+                            <th className="py-2.5 px-3">Reference</th>
+                            <th className="py-2.5 px-3">Type</th>
+                            <th className="py-2.5 px-3">Description</th>
+                            <th className="py-2.5 px-3 text-center">Excel Row(s)</th>
+                            <th className="py-2.5 px-3 text-right">Current S1</th>
+                            <th className="py-2.5 px-3 text-right">Expected Qty</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {parseResult.matchedPositiveMeshLines.map((line) => {
+                            const curRef = refMap.get(line.reference.toUpperCase());
+                            const curS1 = curRef?.stock1 ?? 0;
+                            const matLabel = curRef?.materialType || "Mesh";
+                            const isSoft = matLabel.trim().toLowerCase().includes("soft");
+                            return (
+                              <tr key={line.reference} className="hover:bg-emerald-50/40">
+                                <td className="py-2.5 px-3 font-bold text-slate-900">
+                                  {line.reference}
+                                  {line.occurrenceCount > 1 && (
+                                    <span className="ml-1.5 px-1.5 py-0.5 text-[9px] bg-amber-100 text-amber-800 rounded">
+                                      x{line.occurrenceCount} merged
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                      isSoft
+                                        ? "bg-indigo-50 text-indigo-700 border-indigo-200"
+                                        : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                    }`}
+                                  >
+                                    {matLabel}
                                   </span>
-                                )}
+                                </td>
+                                <td className="py-2.5 px-3 font-sans text-slate-700">{line.description}</td>
+                                <td className="py-2.5 px-3 text-center text-slate-500">
+                                  {line.sourceRows.join(", ")}
+                                </td>
+                                <td className="py-2.5 px-3 text-right text-slate-600">{curS1.toLocaleString()}</td>
+                                <td className="py-2.5 px-3 text-right font-bold text-blue-700">
+                                  {line.quantity.toLocaleString()} PCS
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No positive Mesh or Soft lines found in this invoice.
+                      </div>
+                    ))}
+
+                  {activeTab === "non_mesh" &&
+                    (nonMeshPositiveRows.length > 0 ? (
+                      <table className="w-full text-left text-xs font-mono">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-500 uppercase sticky top-0">
+                          <tr>
+                            <th className="py-2.5 px-3">Reference</th>
+                            <th className="py-2.5 px-3">Category</th>
+                            <th className="py-2.5 px-3">Description</th>
+                            <th className="py-2.5 px-3 text-center">Row</th>
+                            <th className="py-2.5 px-3 text-right">Invoice Qty</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {nonMeshPositiveRows.map((row) => (
+                            <tr
+                              key={`nm-${row.rowNumber}-${row.normalizedReference}`}
+                              className={(row.quantity || 0) > 0 ? "bg-slate-50/40" : "opacity-60"}
+                            >
+                              <td className="py-2 px-3 font-bold text-slate-700">{row.normalizedReference}</td>
+                              <td className="py-2 px-3">
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+                                  {row.knownNonMeshCategory || "Non-Mesh"}
+                                </span>
                               </td>
-                              <td className="py-2.5 px-3 font-sans text-slate-700">{line.description}</td>
-                              <td className="py-2.5 px-3 text-center text-slate-500">
-                                {line.sourceRows.join(", ")}
-                              </td>
-                              <td className="py-2.5 px-3 text-right text-slate-600">{curS1.toLocaleString()}</td>
-                              <td className="py-2.5 px-3 text-right font-bold text-blue-700">
-                                {line.quantity.toLocaleString()} PCS
+                              <td className="py-2 px-3 font-sans text-slate-600">{row.description}</td>
+                              <td className="py-2 px-3 text-center text-slate-400">{row.rowNumber}</td>
+                              <td className="py-2 px-3 text-right text-slate-500">
+                                {(row.quantity || 0).toLocaleString()}
                               </td>
                             </tr>
-                          );
-                        })}
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No non-Mesh rows found in this worksheet.
+                      </div>
+                    ))}
+
+                  {activeTab === "zero" &&
+                    (parseResult.matchedZeroMeshLines.length > 0 ? (
+                      <table className="w-full text-left text-xs font-mono">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-500 uppercase sticky top-0">
+                          <tr>
+                            <th className="py-2.5 px-3">Reference</th>
+                            <th className="py-2.5 px-3">Description</th>
+                            <th className="py-2.5 px-3 text-center">Row</th>
+                            <th className="py-2.5 px-3 text-right">Qty</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {parseResult.matchedZeroMeshLines.map((row) => (
+                            <tr key={`z-${row.rowNumber}-${row.normalizedReference}`}>
+                              <td className="py-2 px-3 font-bold text-slate-600">{row.normalizedReference}</td>
+                              <td className="py-2 px-3 font-sans text-slate-500">{row.description}</td>
+                              <td className="py-2 px-3 text-center text-slate-400">{row.rowNumber}</td>
+                              <td className="py-2 px-3 text-right text-slate-400">0 PCS</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No zero-quantity Mesh/Soft lines in this worksheet.
+                      </div>
+                    ))}
+
+                  {activeTab === "unknown" && (
+                    <table className="w-full text-left text-xs font-mono">
+                      <thead className="bg-amber-50 border-b border-amber-200 text-[10px] text-amber-800 uppercase sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-3">Reference</th>
+                          <th className="py-2.5 px-3">Description &amp; Reason</th>
+                          <th className="py-2.5 px-3 text-center">Row</th>
+                          <th className="py-2.5 px-3 text-right">Qty</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-100">
+                        {parseResult.unknownOrAmbiguousRows
+                          .filter((r) => (r.quantity || 0) > 0)
+                          .map((r) => (
+                            <tr key={`tab-unk-${r.rowNumber}-${r.normalizedReference}`} className="bg-amber-50/30">
+                              <td className="py-2 px-3 font-bold text-amber-950">{r.normalizedReference}</td>
+                              <td className="py-2 px-3 font-sans text-slate-700">
+                                <div>{r.description}</div>
+                                <div className="text-[10px] text-amber-800 mt-0.5">{r.reason}</div>
+                              </td>
+                              <td className="py-2 px-3 text-center text-slate-500">{r.rowNumber}</td>
+                              <td className="py-2 px-3 text-right font-bold text-amber-900">
+                                {(r.quantity || 0).toLocaleString()} PCS
+                              </td>
+                            </tr>
+                          ))}
+                        {parseResult.invalidRows.map((r) => (
+                          <tr key={`tab-inv-${r.rowNumber}`} className="bg-rose-50/40">
+                            <td className="py-2 px-3 font-bold text-rose-900">
+                              {r.normalizedReference || r.rawReference || "(empty)"}
+                            </td>
+                            <td className="py-2 px-3 font-sans text-rose-800">
+                              <div>{r.description}</div>
+                              <div className="text-[10px] font-mono mt-0.5">{r.reason}</div>
+                            </td>
+                            <td className="py-2 px-3 text-center text-rose-500">{r.rowNumber}</td>
+                            <td className="py-2 px-3 text-right font-bold text-rose-700">
+                              {String(r.rawQuantity ?? "—")}
+                            </td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
-                  ) : (
-                    <div className="p-6 text-center text-xs text-slate-500">
-                      No positive Mesh lines found in this invoice.
-                    </div>
                   )}
                 </div>
               </div>
