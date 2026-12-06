@@ -721,6 +721,7 @@ function resolveFirebaseAdminServiceAccount(env = process.env, fallbackProjectId
   return null;
 }
 var IMPERSONATED_AUTH_APP_NAME = "firebase-admin-impersonated-auth";
+var CUSTOM_TOKEN_SIGNER_APP_NAME = "firebase-admin-custom-token-signer";
 function createImpersonatedServiceAccountCredential(targetServiceAccount) {
   const baseAdc = applicationDefault();
   let cachedToken = null;
@@ -802,7 +803,7 @@ function getOrInitFirebaseAdmin(options) {
   }
   const defaultAuth = getAuth(app);
   let adminAuth = defaultAuth;
-  const customTokenAuth = defaultAuth;
+  let customTokenAuth = defaultAuth;
   if (!isEmulator && !explicitServiceAccount && serviceAccountId) {
     let impersonatedApp = getApps().find((a) => a.name === IMPERSONATED_AUTH_APP_NAME);
     if (!impersonatedApp) {
@@ -815,6 +816,17 @@ function getOrInitFirebaseAdmin(options) {
       );
     }
     adminAuth = getAuth(impersonatedApp);
+    let signerApp = getApps().find((a) => a.name === CUSTOM_TOKEN_SIGNER_APP_NAME);
+    if (!signerApp) {
+      signerApp = initializeApp(
+        {
+          credential: applicationDefault(),
+          serviceAccountId
+        },
+        CUSTOM_TOKEN_SIGNER_APP_NAME
+      );
+    }
+    customTokenAuth = getAuth(signerApp);
   }
   let adminDb;
   const hasNamedDb = Boolean(databaseId && databaseId !== "(default)");

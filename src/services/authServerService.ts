@@ -663,6 +663,7 @@ export function resolveFirebaseAdminServiceAccount(
 }
 
 const IMPERSONATED_AUTH_APP_NAME = "firebase-admin-impersonated-auth";
+const CUSTOM_TOKEN_SIGNER_APP_NAME = "firebase-admin-custom-token-signer";
 
 function createImpersonatedServiceAccountCredential(targetServiceAccount: string): Credential {
   const baseAdc = applicationDefault();
@@ -769,7 +770,7 @@ export function getOrInitFirebaseAdmin(options?: {
 
   const defaultAuth = getAuth(app);
   let adminAuth = defaultAuth;
-  const customTokenAuth = defaultAuth;
+  let customTokenAuth = defaultAuth;
 
   if (!isEmulator && !explicitServiceAccount && serviceAccountId) {
     let impersonatedApp = getApps().find((a) => a.name === IMPERSONATED_AUTH_APP_NAME);
@@ -783,6 +784,20 @@ export function getOrInitFirebaseAdmin(options?: {
       );
     }
     adminAuth = getAuth(impersonatedApp);
+
+    // Initialize custom-token signer WITHOUT projectId so firebase-admin@12
+    // does not attach `x-goog-user-project` to IAM `signBlob` under ADC.
+    let signerApp = getApps().find((a) => a.name === CUSTOM_TOKEN_SIGNER_APP_NAME);
+    if (!signerApp) {
+      signerApp = initializeApp(
+        {
+          credential: applicationDefault(),
+          serviceAccountId
+        },
+        CUSTOM_TOKEN_SIGNER_APP_NAME
+      );
+    }
+    customTokenAuth = getAuth(signerApp);
   }
 
   let adminDb: AdminFirestore;

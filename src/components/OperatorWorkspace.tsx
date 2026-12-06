@@ -15,11 +15,9 @@ import {
 import { doc, getDoc, writeBatch, serverTimestamp } from "firebase/firestore";
 import { db } from "../firebase";
 import { 
-  Scan, Check, AlertCircle, RefreshCw, FileText, User as UserIcon, Sparkles, ArrowRight, Layers, Box as BoxIcon, RotateCcw, Eraser, Trash2, CheckCircle2, XCircle, Edit3, Save, X, PlusCircle, Search, Barcode, AlertTriangle, Clock, Truck, FileSpreadsheet, ShieldCheck, Camera
+  Scan, Check, AlertCircle, RefreshCw, FileText, User as UserIcon, Sparkles, ArrowRight, Layers, Box as BoxIcon, RotateCcw, Eraser, Trash2, CheckCircle2, XCircle, Edit3, Save, X, PlusCircle, Search, Barcode, AlertTriangle, Clock, Truck, FileSpreadsheet, ShieldCheck
 } from "lucide-react";
-import { Html5Qrcode } from "html5-qrcode";
 import { CustomReferenceSelect } from "./CustomReferenceSelect";
-import IncomingReceiptModal from "./IncomingReceiptModal";
 import Swal from "sweetalert2";
 import { formatSystemTime } from "../utils/timeUtils";
 import {
@@ -101,9 +99,6 @@ export default function OperatorWorkspace({
     return "INTAKE";
   });
 
-  // Modal for quick multi-reference Incoming Receipt (Stock IN)
-  const [isIncomingModalOpen, setIsIncomingModalOpen] = useState(false);
-
   useEffect(() => {
     try {
       localStorage.setItem("op_selected_mode", opMode);
@@ -183,8 +178,6 @@ export default function OperatorWorkspace({
   const [pendingBlindRef, setPendingBlindRef] = useState<Reference | null>(null);
   const [blindScannerFocused, setBlindScannerFocused] = useState(false);
   const [blindQtyFocused, setBlindQtyFocused] = useState(false);
-  const [isBlindCameraOpen, setIsBlindCameraOpen] = useState(false);
-  const [blindCameraError, setBlindCameraError] = useState("");
   const [submittingBlind, setSubmittingBlind] = useState(false);
   const [recoveringPartial, setRecoveringPartial] = useState(false);
 
@@ -200,7 +193,6 @@ export default function OperatorWorkspace({
   const loadedBlindInvoiceKeyRef = useRef<string | null>(null);
   const submittingBlindRef = useRef(false);
   const blindLastScanRef = useRef<{ payload: string; timestamp: number } | null>(null);
-  const blindCameraInstanceRef = useRef<Html5Qrcode | null>(null);
 
   // Pending Mesh Excel invoices awaiting Operator scanning, recount, or partial posting recovery
   const pendingBlindExcelInvoices = useMemo(
@@ -244,8 +236,6 @@ export default function OperatorWorkspace({
     loadedBlindInvoiceKeyRef.current = null;
     setPendingBlindRef(null);
     blindKeystrokeBufferRef.current = [];
-    setIsBlindCameraOpen(false);
-    setBlindCameraError("");
     setFlaggedScanNotices([]);
     setIsRecapModalOpen(false);
     setRecapConfirmedChecked(false);
@@ -810,10 +800,9 @@ export default function OperatorWorkspace({
     setAutoCorrectNotice("");
 
     let cleanInvoice = invoiceNumber.trim().toUpperCase();
-    const isBlindVerificationActive = opMode === "INTAKE" && Boolean(selectedBlindInvoice);
 
-    if (isBlindVerificationActive) {
-      setErrorMsg("Manual entry is disabled for Pending Invoice Verification. Please scan physical barcodes only.");
+    if (opMode === "INTAKE") {
+      setErrorMsg("New Truck intake requires selecting a Mesh Excel invoice uploaded by the Manager and scanning box barcodes.");
       playErrorBeep();
       return;
     }
@@ -841,7 +830,7 @@ export default function OperatorWorkspace({
       return;
     }
 
-    if (opMode === "INTAKE" && !isBlindVerificationActive && !destinationStock) {
+    if (opMode === "INTAKE" && !destinationStock) {
       setErrorMsg("Please select the destination stock (Stock 1 or Stock 3).");
       playErrorBeep();
       return;
@@ -1609,60 +1598,6 @@ export default function OperatorWorkspace({
     }
   };
 
-  // Optional Camera Barcode Scanner lifecycle for Blind Verification Mode
-  const blindPayloadHandlerRef = useRef(processBlindBarcodePayload);
-  blindPayloadHandlerRef.current = processBlindBarcodePayload;
-
-  useEffect(() => {
-    if (!isBlindCameraOpen || !selectedBlindInvoice) return;
-
-    let cancelled = false;
-    const readerId = "op-blind-camera-reader";
-    setBlindCameraError("");
-
-    const startCamera = async () => {
-      try {
-        const scanner = new Html5Qrcode(readerId);
-        blindCameraInstanceRef.current = scanner;
-        await scanner.start(
-          { facingMode: "environment" },
-          { fps: 10, qrbox: { width: 240, height: 140 } },
-          (decodedText) => {
-            if (!cancelled && decodedText) {
-              blindPayloadHandlerRef.current(decodedText);
-            }
-          },
-          () => {}
-        );
-      } catch (err: any) {
-        if (!cancelled) {
-          setBlindCameraError(
-            err?.message || "Camera scanner could not start. Use your USB/Bluetooth barcode scanner."
-          );
-          setIsBlindCameraOpen(false);
-        }
-      }
-    };
-
-    startCamera();
-
-    return () => {
-      cancelled = true;
-      const inst = blindCameraInstanceRef.current;
-      blindCameraInstanceRef.current = null;
-      if (inst) {
-        inst
-          .stop()
-          .catch(() => {})
-          .finally(() => {
-            try {
-              inst.clear();
-            } catch {}
-          });
-      }
-    };
-  }, [isBlindCameraOpen, selectedBlindInvoice?.id]);
-
   // Controlled removal of an erroneous scan with mandatory reason & immutable audit trail (NO manual edit!)
   const handleRemoveBlindItem = async (item: MeshExcelVerificationItem) => {
     const res = await Swal.fire({
@@ -1728,7 +1663,6 @@ export default function OperatorWorkspace({
     setErrorMsg("");
     setRecapConfirmedChecked(false);
     setRecapDiscrepancyNote("");
-    setIsBlindCameraOpen(false);
     setIsRecapModalOpen(true);
   };
 
@@ -2114,17 +2048,6 @@ export default function OperatorWorkspace({
         </div>
         
         <div className="flex items-center gap-2 self-start sm:self-auto font-mono text-xs">
-          <button
-            type="button"
-            onClick={() => setIsIncomingModalOpen(true)}
-            id="operator-banner-new-truck-btn"
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-bold font-mono transition-all cursor-pointer shadow-2xs active:scale-95"
-            title="Open Incoming Receipt (Stock IN) Modal"
-          >
-            <Truck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-            <span>+ New Truck</span>
-          </button>
-
           {lowStockCount > 0 && (
             <button
               type="button"
@@ -2165,30 +2088,20 @@ export default function OperatorWorkspace({
               </h3>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            {opMode === "INTAKE" && (
+          {opMode !== "INTAKE" && (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setIsIncomingModalOpen(true)}
-                title="Open Incoming Receipt (Stock IN) Modal"
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-xs rounded-xl transition-all cursor-pointer border border-blue-200"
-                id="op-quick-open-receipt-modal-btn"
+                onClick={handleClearInputs}
+                title="Reset fields (ESC)"
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200/80 text-slate-700 font-bold text-xs rounded-xl transition-all cursor-pointer border border-slate-200/80"
               >
-                <Truck className="w-3.5 h-3.5 text-blue-600" />
-                <span>Receipt Form</span>
+                <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                <span>Reset</span>
+                <span className="text-[10px] font-mono text-slate-400 bg-slate-200/80 px-1.5 py-0.2 rounded">ESC</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={handleClearInputs}
-              title="Reset fields (ESC)"
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200/80 text-slate-700 font-bold text-xs rounded-xl transition-all cursor-pointer border border-slate-200/80"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
-              <span>Reset</span>
-              <span className="text-[10px] font-mono text-slate-400 bg-slate-200/80 px-1.5 py-0.2 rounded">ESC</span>
-            </button>
-          </div>
+            </div>
+          )}
         </div>
 
         {/* Operation Mode Selector Tabs */}
@@ -2200,7 +2113,15 @@ export default function OperatorWorkspace({
               setErrorMsg("");
               setSuccessMsg("");
               setAutoCorrectNotice("");
-              setTimeout(() => invoiceRef.current?.focus() || referenceRef.current?.focus(), 50);
+              setTimeout(() => {
+                if (selectedBlindInvoice) {
+                  if (pendingBlindRef) {
+                    blindQtyInputRef.current?.focus();
+                  } else {
+                    blindScannerRef.current?.focus();
+                  }
+                }
+              }, 50);
             }}
             className={`py-2 px-1.5 text-[11px] font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer truncate ${
               opMode === "INTAKE"
@@ -2363,36 +2284,6 @@ export default function OperatorWorkspace({
                   </button>
                 );
               })}
-            </div>
-          </div>
-        )}
-
-
-
-        {/* Other Unvalidated Truck Invoices Quick Selector */}
-        {opMode === "INTAKE" && !selectedBlindInvoice && otherPendingTruckInvoices.length > 0 && (
-          <div className="p-2.5 bg-amber-50/90 border border-amber-200/90 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-            <div className="flex items-center gap-1.5 text-amber-900 font-bold">
-              <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span>Pending Trucks ({otherPendingTruckInvoices.length}):</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {otherPendingTruckInvoices.map((inv) => (
-                <button
-                  key={inv.id}
-                  type="button"
-                  onClick={() => {
-                    setInvoiceNumber(inv.invoiceNumber);
-                    setTimeout(() => referenceRef.current?.focus(), 50);
-                  }}
-                  className="px-2 py-0.5 bg-white hover:bg-amber-100 border border-amber-300 rounded text-[11px] font-bold text-amber-900 transition-colors cursor-pointer flex items-center gap-1"
-                  title={`Load ${inv.invoiceNumber} (${inv.totalQuantity} PCS) to validate`}
-                >
-                  <Truck className="w-3 h-3 text-amber-600" />
-                  <span>{inv.invoiceNumber}</span>
-                  <span className="text-amber-700">({inv.totalQuantity} PCS)</span>
-                </button>
-              ))}
             </div>
           </div>
         )}
@@ -2668,19 +2559,6 @@ export default function OperatorWorkspace({
                       Reset Ref
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setIsBlindCameraOpen((v) => !v)}
-                    id="op-blind-camera-toggle-btn"
-                    className={`px-3.5 py-2 rounded-xl text-xs font-bold font-mono flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
-                      isBlindCameraOpen
-                        ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-700"
-                        : "bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-200"
-                    }`}
-                  >
-                    <Camera className="w-4 h-4" />
-                    <span>{isBlindCameraOpen ? "Stop Camera" : "Camera Scanner"}</span>
-                  </button>
                 </div>
               </div>
 
@@ -2853,23 +2731,6 @@ export default function OperatorWorkspace({
                 </div>
               </div>
 
-              {/* Optional Camera Barcode Scanner Viewport */}
-              {isBlindCameraOpen && (
-                <div className="p-3 bg-slate-900 rounded-xl border border-slate-700 space-y-2">
-                  <div className="text-[11px] font-mono text-slate-300 flex items-center justify-between">
-                    <span>Camera Barcode Scanner Active</span>
-                    <span className="text-emerald-400">Point at box label</span>
-                  </div>
-                  <div id="op-blind-camera-reader" className="w-full max-w-md mx-auto overflow-hidden rounded-lg" />
-                </div>
-              )}
-
-              {blindCameraError && (
-                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-800 font-mono">
-                  {blindCameraError}
-                </div>
-              )}
-
               {/* Recent Flagged / Blocked Scans */}
               {flaggedScanNotices.length > 0 && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-1 text-[11px] font-mono text-rose-900">
@@ -2893,11 +2754,39 @@ export default function OperatorWorkspace({
             </div>
           </div>
           )
+        ) : opMode === "INTAKE" ? (
+          <div
+            className="p-7 bg-slate-50 border-2 border-dashed border-indigo-200 rounded-2xl text-center space-y-3"
+            id="op-excel-invoice-required-panel"
+          >
+            <div className="w-12 h-12 rounded-2xl bg-indigo-100 text-indigo-600 flex items-center justify-center mx-auto">
+              <FileSpreadsheet className="w-6 h-6" />
+            </div>
+            {pendingBlindExcelInvoices.length > 0 ? (
+              <>
+                <h4 className="text-sm font-bold text-slate-900 font-mono uppercase tracking-wide">
+                  Select a Pending Excel Invoice Above
+                </h4>
+                <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
+                  Click one of the Manager-uploaded Mesh Excel invoices above to open the barcode scanner and scan box references and quantities.
+                </p>
+              </>
+            ) : (
+              <>
+                <h4 className="text-sm font-bold text-slate-900 font-mono uppercase tracking-wide">
+                  Waiting for Manager Excel Invoice
+                </h4>
+                <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
+                  New Truck intake depends on a Mesh Excel invoice uploaded by the Manager. Once uploaded, it will appear here automatically for barcode scanning.
+                </p>
+              </>
+            )}
+          </div>
         ) : (
         <form onSubmit={handleFormSubmit} className="space-y-5">
           
-          {/* INVOICE NUMBER: Required for Legacy INTAKE, Optional for INCOMPLETA */}
-          {(opMode === "INTAKE" || opMode === "INCOMPLETA") && (
+          {/* INVOICE NUMBER: Optional for INCOMPLETA */}
+          {opMode === "INCOMPLETA" && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
@@ -3707,318 +3596,6 @@ export default function OperatorWorkspace({
           </div>
         )}
 
-        {/* ---------------------------------------------------- */}
-        {/* SCANNED RECORDS SECTION FOR INTAKE (INVOICE-AFFILIATED) */}
-        {/* ---------------------------------------------------- */}
-        {opMode === "INTAKE" && !selectedBlindInvoice && (
-          <div className="pt-6 border-t border-slate-200/80 space-y-4" id="operator-scanned-records-section">
-            
-            {/* Header with Invoice Number Affiliation & Summary */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-50/80 p-3.5 rounded-xl border border-slate-200/80">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-blue-100 text-blue-700 rounded-lg shrink-0">
-                  <BoxIcon className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                      SCANNED RECORDS:
-                    </h4>
-                    <span className="font-mono font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 text-xs">
-                      {invoiceNumber.trim() ? invoiceNumber.trim().toUpperCase() : "NO INVOICE"}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 font-mono mt-0.5">
-                    {activePendingInvoice && activePendingInvoice.items.length > 0 
-                      ? `${activePendingInvoice.totalBoxes} Boxes • ${activePendingInvoice.totalQuantity} PCS` 
-                      : "0 Boxes"}
-                  </p>
-                </div>
-              </div>
-
-              {activePendingInvoice && activePendingInvoice.items.length > 0 && (
-                <div className="flex items-center gap-2 self-start sm:self-auto">
-                  <button
-                    type="button"
-                    onClick={() => setIsEditMode(!isEditMode)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold font-mono flex items-center gap-1.5 transition-colors cursor-pointer border ${
-                      isEditMode
-                        ? "bg-blue-600 text-white border-blue-600 shadow-xs"
-                        : "bg-white text-slate-700 hover:bg-slate-100 border-slate-200"
-                    }`}
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    <span>{isEditMode ? "DONE" : "EDIT"}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleApproveCurrentInvoice}
-                    disabled={approvingInvoice || cancellingInvoice}
-                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs uppercase tracking-wider rounded-lg shadow-xs transition-all cursor-pointer flex items-center gap-1.5 shrink-0 disabled:opacity-50 font-mono"
-                    id="op-header-validate-invoice-btn"
-                  >
-                    {approvingInvoice ? (
-                      <>
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        <span>VALIDATING...</span>
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>VALIDATE ({activePendingInvoice.totalQuantity} PCS)</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Scanned Records List / Table */}
-            {activePendingInvoice && activePendingInvoice.items.length > 0 ? (
-              <div className="divide-y divide-slate-100 text-xs font-mono max-h-72 overflow-y-auto bg-white rounded-xl border border-slate-200/80 p-2 shadow-2xs">
-                {activePendingInvoice.items.map((item, idx) => {
-                  const isEditingThis = editingItemId === item.id;
-
-                  return (
-                    <div key={item.id} className="py-2.5 px-3 hover:bg-slate-50 rounded-lg transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      
-                      {/* Record Reference & Barcode */}
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <span className="w-6 h-6 rounded-md bg-slate-100 text-[10px] flex items-center justify-center text-slate-700 font-bold shrink-0">
-                          #{idx + 1}
-                        </span>
-
-                        {isEditingThis ? (
-                          <div className="flex items-center gap-2 flex-1 flex-wrap">
-                            <input
-                              type="text"
-                              value={editRef}
-                              onChange={(e) => setEditRef(e.target.value.toUpperCase())}
-                              placeholder="REF CODE"
-                              className="px-2.5 py-1 bg-white border border-blue-400 rounded-md text-xs font-bold text-slate-900 uppercase w-28 focus:outline-none"
-                            />
-                            <input
-                              type="number"
-                              value={editQty}
-                              onChange={(e) => setEditQty(e.target.value)}
-                              placeholder="QTY"
-                              min="1"
-                              className="px-2.5 py-1 bg-white border border-blue-400 rounded-md text-xs font-bold text-slate-900 w-20 focus:outline-none"
-                            />
-                            <select
-                              value={editDestinationStock}
-                              onChange={(e) => setEditDestinationStock(e.target.value as "Stock 1" | "Stock 2" | "Stock 3")}
-                              className="px-2 py-1 bg-white border border-blue-400 rounded-md text-[11px] font-bold text-slate-900 font-mono focus:outline-none"
-                            >
-                              <option value="Stock 1">STOCK 1</option>
-                              <option value="Stock 2">STOCK 2</option>
-                              <option value="Stock 3">STOCK 3</option>
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => handleSaveItemEdit(item.id)}
-                              className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md text-xs font-bold flex items-center gap-1 cursor-pointer"
-                              title="Save record changes"
-                            >
-                              <Save className="w-3.5 h-3.5" />
-                              <span>Save</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingItemId(null)}
-                              className="p-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-md text-xs font-bold flex items-center gap-1 cursor-pointer"
-                              title="Cancel editing"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-bold text-slate-900 text-xs truncate">{item.reference}</span>
-                              <span className="text-[10px] text-slate-500 font-sans truncate">
-                                ({references.find(r => r.code === item.reference)?.description || item.materialType || "Mesh"})
-                              </span>
-                              {item.destinationStock === "Stock 3" ? (
-                                <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-50 text-emerald-600 border border-emerald-200 font-mono">
-                                  STOCK 3
-                                </span>
-                              ) : item.destinationStock === "Stock 2" ? (
-                                <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-indigo-50 text-indigo-600 border border-indigo-200 font-mono">
-                                  STOCK 2
-                                </span>
-                              ) : (
-                                <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-blue-50 text-blue-600 border border-blue-200 font-mono">
-                                  STOCK 1
-                                </span>
-                              )}
-                            </div>
-                            <span className="text-[10px] text-slate-400 block truncate font-mono mt-0.5">
-                              Barcode: {item.boxBarcode} &bull; Scanned: {item.scannedAt ? formatSystemTime(item.scannedAt) : "Just now"}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Record Quantity & Action Controls */}
-                      {!isEditingThis && (
-                        <div className="flex items-center gap-3 shrink-0 self-end sm:self-auto">
-                          <div className="text-right">
-                            <span className="font-bold text-blue-700 bg-blue-50 px-3 py-1 rounded-md border border-blue-200 text-xs inline-block">
-                              {item.quantity} PCS
-                            </span>
-                            {item.difference !== undefined && item.difference !== 0 && (
-                              <span className="text-[10px] text-amber-700 block mt-0.5 font-bold">
-                                Diff: {item.difference > 0 ? '+' : ''}${item.difference}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleStartEditItem(item)}
-                              title="Edit this scanned box quantity or reference"
-                              className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer border border-slate-200/60"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveScannedItem(item.id)}
-                              title="Remove this box from invoice"
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer border border-slate-200/60"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="p-6 bg-slate-50/60 rounded-xl border border-dashed border-slate-200 text-center space-y-1">
-                <BoxIcon className="w-8 h-8 text-slate-300 mx-auto" />
-                <p className="text-xs font-semibold text-slate-600">
-                  {invoiceNumber.trim() 
-                    ? `No scanned boxes yet for Invoice ${invoiceNumber.trim().toUpperCase()}` 
-                    : "No invoice entered yet"}
-                </p>
-               
-              </div>
-            )}
-
-            {/* TOTAL BY REFERENCE UNDER SCANNED RECORDS */}
-            {activePendingInvoice && activePendingInvoice.items.length > 0 && activeInvoiceRefBreakdown.length > 0 && (
-              <div className="p-3.5 bg-slate-900 text-slate-100 rounded-xl font-mono text-xs border border-slate-800 space-y-2 shadow-2xs">
-                <div className="flex items-center justify-between pb-2 border-b border-slate-800 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  <span className="flex items-center gap-1.5 text-blue-400">
-                    <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse"></span>
-                    TOTAL BY REFERENCE ({activeInvoiceRefBreakdown.length} {activeInvoiceRefBreakdown.length === 1 ? 'REF' : 'REFS'})
-                  </span>
-                  <span className="text-emerald-400 font-bold">
-                    TOTAL: {activePendingInvoice.totalQuantity} PCS ({activePendingInvoice.totalBoxes} BOXES)
-                  </span>
-                </div>
-
-                <div className="space-y-1.5">
-                  {activeInvoiceRefBreakdown.map((item) => (
-                    <div 
-                      key={`op-ref-${item.reference}`} 
-                      className="flex items-center justify-between py-1.5 px-2.5 rounded-lg bg-slate-800/90 border border-slate-700/60"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-white text-xs tracking-wider">
-                          {item.reference}
-                        </span>
-                        {item.s1Qty > 0 && (
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-800/80">
-                            S1: {item.s1Qty} pcs
-                          </span>
-                        )}
-                        {item.s2Qty > 0 && (
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-950/80 text-indigo-300 border border-indigo-800/80">
-                            S2: {item.s2Qty} pcs
-                          </span>
-                        )}
-                        {item.s3Qty > 0 && (
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-950/80 text-amber-300 border border-amber-800/80">
-                            S3: {item.s3Qty} pcs
-                          </span>
-                        )}
-                      </div>
-                      <span className="font-bold text-amber-300">
-                        {item.quantity.toLocaleString()} pcs
-                        <span className="text-slate-400 text-[10px] ml-2 font-normal">({item.boxes} {item.boxes === 1 ? 'box' : 'boxes'})</span>
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* ACTION BUTTONS DIRECTLY UNDER THE RECORDS: VALID / EDIT / CANCEL */}
-            {activePendingInvoice && activePendingInvoice.items.length > 0 && (
-              <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-3" id="operator-invoice-action-buttons">
-                
-                {/* EDIT BUTTON / CANCEL BUTTON */}
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsEditMode(!isEditMode)}
-                    className={`flex-1 py-3 px-4 rounded-xl text-xs font-bold uppercase tracking-wider font-mono transition-all flex items-center justify-center gap-2 cursor-pointer border ${
-                      isEditMode
-                        ? "bg-slate-800 hover:bg-slate-900 text-white border-slate-800 shadow-xs"
-                        : "bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300"
-                    }`}
-                    id="op-toggle-edit-mode-btn"
-                  >
-                    <Edit3 className="w-4 h-4" />
-                    <span>{isEditMode ? "DONE" : "EDIT"}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleCancelCurrentInvoice}
-                    disabled={cancellingInvoice || approvingInvoice}
-                    className="p-3 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold rounded-xl transition-all cursor-pointer flex items-center justify-center shrink-0 disabled:opacity-50"
-                    title="Cancel invoice"
-                  >
-                    <XCircle className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* VALID (VALIDATE INVOICE) BUTTON */}
-                <button
-                  type="button"
-                  onClick={handleApproveCurrentInvoice}
-                  disabled={approvingInvoice || cancellingInvoice}
-                  className="py-3 px-6 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs uppercase tracking-wider rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50"
-                  id="op-validate-invoice-btn"
-                >
-                  {approvingInvoice ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      VALIDATING...
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="w-4 h-4" />
-                      VALID ({activePendingInvoice.totalQuantity} PCS)
-                    </>
-                  )}
-                </button>
-
-              </div>
-            )}
-
-          </div>
-        )}
-
       </div>
 
       {/* Final Review & Explicit Validation Recap Modal */}
@@ -4209,18 +3786,6 @@ export default function OperatorWorkspace({
           </div>
         </div>
       )}
-
-      {/* Incoming Receipt (Stock IN) Modal */}
-      <IncomingReceiptModal
-        isOpen={isIncomingModalOpen}
-        onClose={() => setIsIncomingModalOpen(false)}
-        references={references}
-        currentUser={currentUser}
-        onSuccess={(msg) => {
-          setSuccessMsg(msg);
-          playSuccessBeep();
-        }}
-      />
 
     </div>
   );

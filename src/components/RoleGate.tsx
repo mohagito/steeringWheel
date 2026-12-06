@@ -441,16 +441,16 @@ export default function RoleGate({ onLogin, authNotice }: RoleGateProps) {
                 </div>
 
                 {/* Status / Alert feedback message */}
-                <div className="h-6 flex items-center justify-center mb-2">
+                <div className="min-h-[28px] w-full max-w-[340px] flex items-center justify-center mb-3">
                   {verifying && (
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-blue-500/15 border border-blue-500/30 text-blue-300 rounded-full text-[10px] font-mono font-bold">
-                      <Loader2 className="w-3 h-3 animate-spin" />
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-blue-500/15 border border-blue-500/30 text-blue-300 rounded-lg text-[10px] font-mono font-bold">
+                      <Loader2 className="w-3 h-3 shrink-0 animate-spin" />
                       <span>VERIFYING...</span>
                     </div>
                   )}
                   {!verifying && lockoutSeconds > 0 && (
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 rounded-full text-[10px] font-mono font-bold">
-                      <Clock className="w-3 h-3" />
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-amber-500/15 border border-amber-500/30 text-amber-300 rounded-lg text-[10px] font-mono font-bold">
+                      <Clock className="w-3 h-3 shrink-0" />
                       <span>LOCKED ({lockoutSeconds}s)</span>
                     </div>
                   )}
@@ -458,9 +458,9 @@ export default function RoleGate({ onLogin, authNotice }: RoleGateProps) {
                     <motion.div
                       initial={{ opacity: 0, scale: 0.95 }}
                       animate={{ opacity: 1, scale: 1 }}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-rose-500/15 border border-rose-500/30 text-rose-400 rounded-full text-[10px] font-mono font-bold"
+                      className="inline-flex items-start gap-1.5 px-3 py-1.5 bg-rose-500/15 border border-rose-500/30 text-rose-400 rounded-xl text-[10px] font-mono font-bold leading-snug text-left break-words max-w-full"
                     >
-                      <AlertCircle className="w-3 h-3" />
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                       <span>{error}</span>
                     </motion.div>
                   )}
@@ -468,9 +468,9 @@ export default function RoleGate({ onLogin, authNotice }: RoleGateProps) {
                     <motion.div
                       initial={{ opacity: 0, scale: 0.95 }}
                       animate={{ opacity: 1, scale: 1 }}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 rounded-full text-[10px] font-mono font-bold"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 rounded-lg text-[10px] font-mono font-bold"
                     >
-                      <Check className="w-3.5 h-3.5" />
+                      <Check className="w-3.5 h-3.5 shrink-0" />
                       <span>ACCESS GRANTED</span>
                     </motion.div>
                   )}
