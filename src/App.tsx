@@ -308,7 +308,15 @@ export default function App() {
       if (currentUser.role === "admin" && activeTab === "records") {
         setActiveTab("dashboard");
       }
-      if (currentUser.role === "operator" && activeTab === "admin") {
+      if (
+        currentUser.role === "operator" &&
+        (activeTab === "admin" ||
+          activeTab === "deliveries" ||
+          activeTab === "production" ||
+          activeTab === "daily-production-demo" ||
+          activeTab === "desassemblage" ||
+          activeTab === "scrap")
+      ) {
         setActiveTab("operator");
       }
     }
@@ -1767,23 +1775,25 @@ export default function App() {
 
 
 
-            {/* Deliveries Tab */}
-            <button
-              onClick={() => navigateTab("deliveries")}
-              onMouseEnter={() => prefetchTab("deliveries")}
-              onFocus={() => prefetchTab("deliveries")}
-              id="nav-tab-deliveries"
-              className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
-                activeTab === "deliveries"
-                  ? "text-white font-bold bg-[#0f1e36] border-brand-500"
-                  : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Truck className="w-4 h-4 shrink-0" />
-                <span>Deliveries</span>
-              </div>
-            </button>
+            {/* Deliveries Tab (Hidden from Operator Portal) */}
+            {currentUser.role !== "operator" && (
+              <button
+                onClick={() => navigateTab("deliveries")}
+                onMouseEnter={() => prefetchTab("deliveries")}
+                onFocus={() => prefetchTab("deliveries")}
+                id="nav-tab-deliveries"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "deliveries"
+                    ? "text-white font-bold bg-[#0f1e36] border-brand-500"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Truck className="w-4 h-4 shrink-0" />
+                  <span>Deliveries</span>
+                </div>
+              </button>
+            )}
 
             {/* Invoice Directory / Archive Tab */}
             <button
@@ -1803,71 +1813,79 @@ export default function App() {
               </div>
             </button>
 
-            {/* Production Tab */}
-            <button
-              onClick={() => navigateTab("production")}
-              onMouseEnter={() => prefetchTab("production")}
-              onFocus={() => prefetchTab("production")}
-              id="nav-tab-production"
-              className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
-                activeTab === "production"
-                  ? "text-blue-400 font-bold bg-[#0f1e36] border-blue-400"
-                  : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
-              }`}
-            >
-              <Factory className="w-4 h-4 shrink-0" />
-              <span>Production</span>
-            </button>
+            {/* Production Tab (Hidden from Operator Portal) */}
+            {currentUser.role !== "operator" && (
+              <button
+                onClick={() => navigateTab("production")}
+                onMouseEnter={() => prefetchTab("production")}
+                onFocus={() => prefetchTab("production")}
+                id="nav-tab-production"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "production"
+                    ? "text-blue-400 font-bold bg-[#0f1e36] border-blue-400"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <Factory className="w-4 h-4 shrink-0" />
+                <span>Production</span>
+              </button>
+            )}
 
-            {/* Daily Production Tab */}
-            <button
-              onClick={() => navigateTab("daily-production-demo")}
-              onMouseEnter={() => prefetchTab("daily-production-demo")}
-              onFocus={() => prefetchTab("daily-production-demo")}
-              id="nav-tab-daily-production-demo"
-              className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
-                activeTab === "daily-production-demo"
-                  ? "text-emerald-400 font-bold bg-[#0f1e36] border-emerald-400"
-                  : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
-              }`}
-            >
-              <FileSpreadsheet className="w-4 h-4 shrink-0 text-emerald-400" />
-              <span>Daily Production</span>
-            </button>
+            {/* Daily Production Tab (Hidden from Operator Portal) */}
+            {currentUser.role !== "operator" && (
+              <button
+                onClick={() => navigateTab("daily-production-demo")}
+                onMouseEnter={() => prefetchTab("daily-production-demo")}
+                onFocus={() => prefetchTab("daily-production-demo")}
+                id="nav-tab-daily-production-demo"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "daily-production-demo"
+                    ? "text-emerald-400 font-bold bg-[#0f1e36] border-emerald-400"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <FileSpreadsheet className="w-4 h-4 shrink-0 text-emerald-400" />
+                <span>Daily Production</span>
+              </button>
+            )}
 
-            {/* Unwrapped S2 Tab */}
-            <button
-              onClick={() => navigateTab("desassemblage")}
-              onMouseEnter={() => prefetchTab("desassemblage")}
-              onFocus={() => prefetchTab("desassemblage")}
-              id="nav-tab-desassemblage"
-              className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
-                activeTab === "desassemblage"
-                  ? "text-purple-400 font-bold bg-[#0f1e36] border-purple-400"
-                  : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
-              }`}
-            >
-              <Hammer className="w-4 h-4 shrink-0 text-purple-400" />
-              <span>Unwrapped S2</span>
-            </button>
+            {/* Unwrapped S2 Tab (Hidden from Operator Portal) */}
+            {currentUser.role !== "operator" && (
+              <button
+                onClick={() => navigateTab("desassemblage")}
+                onMouseEnter={() => prefetchTab("desassemblage")}
+                onFocus={() => prefetchTab("desassemblage")}
+                id="nav-tab-desassemblage"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "desassemblage"
+                    ? "text-purple-400 font-bold bg-[#0f1e36] border-purple-400"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <Hammer className="w-4 h-4 shrink-0 text-purple-400" />
+                <span>Unwrapped S2</span>
+              </button>
+            )}
 
-            {/* SCRAP Tab */}
-            <button
-              onClick={() => navigateTab("scrap")}
-              onMouseEnter={() => prefetchTab("scrap")}
-              onFocus={() => prefetchTab("scrap")}
-              id="nav-tab-scrap"
-              className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
-                activeTab === "scrap"
-                  ? "text-rose-400 font-bold bg-[#0f1e36] border-rose-500"
-                  : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Trash2 className="w-4 h-4 shrink-0" />
-                <span>SCRAP (NOK)</span>
-              </div>
-            </button>
+            {/* SCRAP Tab (Hidden from Operator Portal) */}
+            {currentUser.role !== "operator" && (
+              <button
+                onClick={() => navigateTab("scrap")}
+                onMouseEnter={() => prefetchTab("scrap")}
+                onFocus={() => prefetchTab("scrap")}
+                id="nav-tab-scrap"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "scrap"
+                    ? "text-rose-400 font-bold bg-[#0f1e36] border-rose-500"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span>SCRAP (NOK)</span>
+                </div>
+              </button>
+            )}
 
             {/* Manage References Tab (Supervisor & Admin ONLY) */}
             {(currentUser.role === "supervisor" || currentUser.role === "admin") && (
@@ -2192,7 +2210,7 @@ export default function App() {
 
 
 
-              {activeTab === "deliveries" && (
+              {activeTab === "deliveries" && currentUser.role !== "operator" && (
                 <DeliveriesWorkspace
                   deliveries={deliveries}
                   references={references}
@@ -2212,7 +2230,7 @@ export default function App() {
                 />
               )}
 
-              {activeTab === "production" && (
+              {activeTab === "production" && currentUser.role !== "operator" && (
                 <ProductionWorkspace
                   productions={synchronizedProductions}
                   references={references}
@@ -2224,7 +2242,7 @@ export default function App() {
                 />
               )}
 
-              {activeTab === "daily-production-demo" && (
+              {activeTab === "daily-production-demo" && currentUser.role !== "operator" && (
                 <DailyProductionWorkspace
                   references={references}
                   currentUser={currentUser}
@@ -2238,7 +2256,7 @@ export default function App() {
                 />
               )}
 
-              {activeTab === "desassemblage" && (
+              {activeTab === "desassemblage" && currentUser.role !== "operator" && (
                 <DesassemblageWorkspace
                   references={references}
                   currentUser={currentUser}
@@ -2249,7 +2267,7 @@ export default function App() {
                 />
               )}
 
-              {activeTab === "scrap" && (
+              {activeTab === "scrap" && currentUser.role !== "operator" && (
                 <ScrapWorkspace
                   scraps={scraps}
                   references={references}

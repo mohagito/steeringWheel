@@ -2776,9 +2776,7 @@ export default function OperatorWorkspace({
                 <h4 className="text-sm font-bold text-slate-900 font-mono uppercase tracking-wide">
                   Waiting for Manager Excel Invoice
                 </h4>
-                <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-                  New Truck intake depends on a Mesh Excel invoice uploaded by the Manager. Once uploaded, it will appear here automatically for barcode scanning.
-                </p>
+                
               </>
             )}
           </div>
