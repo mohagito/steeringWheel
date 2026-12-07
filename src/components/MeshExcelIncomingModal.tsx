@@ -57,6 +57,19 @@ export default function MeshExcelIncomingModal({
     return map;
   }, [references]);
 
+  const nonMeshPositiveRows = useMemo(
+    () =>
+      parseResult
+        ? [...parseResult.knownNonMeshRows].sort((a, b) => (b.quantity || 0) - (a.quantity || 0))
+        : [],
+    [parseResult]
+  );
+
+  const nonMeshPositiveCount = useMemo(
+    () => nonMeshPositiveRows.filter((r) => (r.quantity || 0) > 0).length,
+    [nonMeshPositiveRows]
+  );
+
   if (!isOpen || !isManagerOrSupervisor) return null;
 
   const resetModalState = () => {
@@ -160,19 +173,6 @@ export default function MeshExcelIncomingModal({
   const unknownPositiveCount = parseResult
     ? parseResult.unknownOrAmbiguousRows.filter((r) => (r.quantity || 0) > 0).length
     : 0;
-
-  const nonMeshPositiveRows = useMemo(
-    () =>
-      parseResult
-        ? [...parseResult.knownNonMeshRows].sort((a, b) => (b.quantity || 0) - (a.quantity || 0))
-        : [],
-    [parseResult]
-  );
-
-  const nonMeshPositiveCount = useMemo(
-    () => nonMeshPositiveRows.filter((r) => (r.quantity || 0) > 0).length,
-    [nonMeshPositiveRows]
-  );
 
   const flaggedTotalCount = unknownPositiveCount + (parseResult?.invalidRows.length || 0);
 
