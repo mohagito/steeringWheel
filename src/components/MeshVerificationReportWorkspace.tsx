@@ -22,7 +22,8 @@ import {
   ChevronLeft,
   ChevronRight,
   CheckCircle2,
-  Trash2
+  Trash2,
+  Eye
 } from "lucide-react";
 import Swal from "sweetalert2";
 import {
@@ -40,7 +41,8 @@ import {
   editPendingMeshExcelReferenceQuantity,
   editPostedMeshExcelReferenceQuantity,
   approveAndPostMeshExcelInvoice,
-  deleteMeshExcelInvoiceWithoutStockImpact
+  deleteMeshExcelInvoiceWithoutStockImpact,
+  markMeshExcelReportCheckedByManager
 } from "../services/meshExcelWorkflowService";
 import { formatSystemDateTime, getMoroccoTodayDateString } from "../utils/timeUtils";
 import {
@@ -140,6 +142,7 @@ function getLineStatusDisplay(
 
 interface InvoiceReportRowProps {
   rep: ComputedInvoiceReport;
+  isChecked: boolean;
   isDownloadingPdf: boolean;
   isDeleting: boolean;
   onOpenReport: (invoiceId: string) => void;
@@ -149,6 +152,7 @@ interface InvoiceReportRowProps {
 
 const InvoiceReportRow = memo(function InvoiceReportRow({
   rep,
+  isChecked,
   isDownloadingPdf,
   isDeleting,
   onOpenReport,
@@ -277,9 +281,32 @@ const InvoiceReportRow = memo(function InvoiceReportRow({
           <button
             type="button"
             onClick={() => onOpenReport(rep.pub.id)}
-            className="px-2.5 py-1 text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50/70 rounded-md transition-colors cursor-pointer"
+            title={
+              isChecked
+                ? `Checked${rep.pub.managerCheckedBy ? ` by ${rep.pub.managerCheckedBy}` : ""}${
+                    rep.pub.managerCheckedAt
+                      ? ` on ${formatSystemDateTime(rep.pub.managerCheckedAt)}`
+                      : ""
+                  } — Click to open report`
+                : `Not yet opened by Manager — Click to view report ${rep.pub.invoiceNumber}`
+            }
+            className={
+              isChecked
+                ? "px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-100 hover:bg-emerald-200/80 border border-emerald-300 rounded-md inline-flex items-center gap-1 shadow-2xs transition-colors cursor-pointer"
+                : "px-2.5 py-1 text-xs font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200/90 border border-amber-300 rounded-md inline-flex items-center gap-1 shadow-2xs transition-colors cursor-pointer"
+            }
           >
-            View
+            {isChecked ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                <span>Checked</span>
+              </>
+            ) : (
+              <>
+                <Eye className="w-3.5 h-3.5 text-amber-800 shrink-0" />
+                <span>View</span>
+              </>
+            )}
           </button>
           <button
             type="button"
@@ -443,6 +470,7 @@ export default function MeshVerificationReportWorkspace({
   const [loadingPrivateMap, setLoadingPrivateMap] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
+  const [localCheckedIds, setLocalCheckedIds] = useState<Set<string>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [statusFilter, setStatusFilter] = useState<ReportStatusFilter>("ALL");
@@ -609,9 +637,29 @@ export default function MeshVerificationReportWorkspace({
     setPage(1);
   }, []);
 
-  const handleOpenReport = useCallback((invoiceId: string) => {
-    setSelectedInvoiceId(invoiceId);
-  }, []);
+  const handleOpenReport = useCallback(
+    (invoiceId: string) => {
+      setSelectedInvoiceId(invoiceId);
+      const target = allReports.find((r) => r.pub.id === invoiceId);
+      const alreadyChecked = Boolean(
+        target?.pub.managerCheckedAt || localCheckedIds.has(invoiceId)
+      );
+      if (!alreadyChecked && isManagerOrSupervisor) {
+        setLocalCheckedIds((prev) => {
+          const next = new Set(prev);
+          next.add(invoiceId);
+          return next;
+        });
+        void markMeshExcelReportCheckedByManager({
+          invoiceId,
+          actingUser: currentUser
+        }).catch((err) => {
+          console.warn("Could not persist manager checked status:", err);
+        });
+      }
+    },
+    [allReports, localCheckedIds, isManagerOrSupervisor, currentUser]
+  );
 
   const handleExportMasterCsv = useCallback(() => {
     if (filteredReports.length === 0) {
@@ -1785,6 +1833,9 @@ export default function MeshVerificationReportWorkspace({
                     <InvoiceReportRow
                       key={rep.pub.id}
                       rep={rep}
+                      isChecked={Boolean(
+                        rep.pub.managerCheckedAt || localCheckedIds.has(rep.pub.id)
+                      )}
                       isDownloadingPdf={downloadingPdfId === rep.pub.id}
                       isDeleting={deletingId === rep.pub.id}
                       onOpenReport={handleOpenReport}

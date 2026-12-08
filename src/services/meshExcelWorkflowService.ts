@@ -7,6 +7,7 @@ import {
   getDocs,
   onSnapshot,
   runTransaction,
+  updateDoc,
   query,
   where,
   Firestore
@@ -3008,6 +3009,35 @@ export async function deleteMeshExcelInvoiceWithoutStockImpact(
   } finally {
     inFlightDeleteLocks.delete(cleanInvoiceId);
   }
+}
+
+/**
+ * MANAGER / ADMIN ONLY — Persists the first time a Manager opens an Excel verification report
+ * so the report list visually distinguishes unread ("View") vs opened ("Checked") invoices
+ * across sessions and devices without touching stock or immutable invoice fields.
+ */
+export async function markMeshExcelReportCheckedByManager(params: {
+  invoiceId: string;
+  actingUser: User;
+}): Promise<{ managerCheckedAt: string; managerCheckedBy: string } | null> {
+  if (!params.actingUser || (params.actingUser.role !== "admin" && params.actingUser.role !== "supervisor")) {
+    return null;
+  }
+
+  const cleanInvoiceId = (params.invoiceId || "").trim();
+  if (!cleanInvoiceId || !VALID_FIRESTORE_DOC_ID_RE.test(cleanInvoiceId)) {
+    return null;
+  }
+
+  const now = new Date().toISOString();
+  const checkedBy = (params.actingUser.fullName || params.actingUser.username || "Manager").trim();
+
+  await updateDoc(doc(db, MESH_EXCEL_PUBLIC_COLLECTION, cleanInvoiceId), {
+    managerCheckedAt: now,
+    managerCheckedBy: checkedBy
+  });
+
+  return { managerCheckedAt: now, managerCheckedBy: checkedBy };
 }
 
 /**

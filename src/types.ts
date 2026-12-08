@@ -761,6 +761,8 @@ export interface MeshExcelInvoicePublic {
   modifiedAfterScanningBy?: string;
   adjustedReferenceTotals?: Record<string, number>;
   postScanAdjustments?: MeshExcelPostScanAdjustment[];
+  managerCheckedAt?: string;
+  managerCheckedBy?: string;
 }
 
 /**
