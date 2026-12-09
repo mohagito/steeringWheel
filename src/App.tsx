@@ -311,6 +311,7 @@ export default function App() {
       if (
         currentUser.role === "operator" &&
         (activeTab === "admin" ||
+          activeTab === "stock" ||
           activeTab === "deliveries" ||
           activeTab === "production" ||
           activeTab === "daily-production-demo" ||
@@ -1692,23 +1693,25 @@ export default function App() {
               </button>
             )}
 
-            {/* Stock Tab */}
-            <button
-              onClick={() => navigateTab("stock")}
-              onMouseEnter={() => prefetchTab("stock")}
-              onFocus={() => prefetchTab("stock")}
-              id="nav-tab-stock"
-              className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
-                activeTab === "stock"
-                  ? "text-white font-bold bg-[#0f1e36] border-brand-500"
-                  : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Database className="w-4 h-4 shrink-0" />
-                <span>Stock</span>
-              </div>
-            </button>
+            {/* Stock Tab (temporarily hidden for Operators) */}
+            {currentUser.role !== "operator" && (
+              <button
+                onClick={() => navigateTab("stock")}
+                onMouseEnter={() => prefetchTab("stock")}
+                onFocus={() => prefetchTab("stock")}
+                id="nav-tab-stock"
+                className={`p-2.5 rounded-sm text-xs md:text-sm font-semibold transition-all flex items-center gap-3 cursor-pointer w-full text-left select-none border-l-2 ${
+                  activeTab === "stock"
+                    ? "text-white font-bold bg-[#0f1e36] border-brand-500"
+                    : "text-slate-400 hover:bg-[#0f1e36]/50 hover:text-white border-transparent"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Database className="w-4 h-4 shrink-0" />
+                  <span>Stock</span>
+                </div>
+              </button>
+            )}
 
             {/* Stock Inventory Tab (Manager Physical Count & Reconciliation) */}
             {(currentUser.role === "supervisor" || currentUser.role === "admin") && (
@@ -2091,8 +2094,8 @@ export default function App() {
               </button>
             )}
 
-            {/* Low Stock Real-Time Alert Indicator for All Portals (Operator, Supervisor & Manager) */}
-            {lowStockReferences.length > 0 && (
+            {/* Low Stock Real-Time Alert Indicator (hidden for Operators while Stock is hidden) */}
+            {currentUser.role !== "operator" && lowStockReferences.length > 0 && (
               <button
                 onClick={() => setIsGlobalLowStockModalOpen(true)}
                 id="header-low-stock-alert-btn"
@@ -2142,7 +2145,7 @@ export default function App() {
                 />
               )}
 
-              {activeTab === "stock" && (
+              {activeTab === "stock" && currentUser.role !== "operator" && (
                 <StockWorkspace 
                   boxes={boxes} 
                   adjustments={adjustments} 
