@@ -1540,6 +1540,25 @@ export default function App() {
     setActiveModule(null);
     sessionStorage.removeItem("epp_active_tab");
     sessionStorage.removeItem("epp_active_module");
+    sessionStorage.removeItem("epp_op_selected_mode");
+    sessionStorage.removeItem("epp_op_selected_excel_invoice");
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (key && (key.startsWith("epp_op_pegadas_batch_") || key.startsWith("epp_op_invoice_"))) {
+          sessionStorage.removeItem(key);
+        }
+      }
+      localStorage.removeItem("op_pegadas_batch");
+      localStorage.removeItem("op_invoice");
+      localStorage.removeItem("op_selected_mode");
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith("op_truck_draft_")) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch (e) {}
   };
 
   if (!authInitialized || loading) {

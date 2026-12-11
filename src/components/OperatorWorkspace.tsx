@@ -77,10 +77,44 @@ export default function OperatorWorkspace({
   onNavigateToTab
 }: OperatorWorkspaceProps) {
   
-  // Persisted Invoice Input (Used only for INTAKE mode)
+  const pegadasSessionKey = `epp_op_pegadas_batch_${currentUser.id}`;
+  const invoiceSessionKey = `epp_op_invoice_${currentUser.id}`;
+
+  // Helper: only restore shift drafts from today and younger than 8 hours (never resurrect old days' scans)
+  const filterFreshShiftBatch = (items: unknown): ScannedTransferItem[] => {
+    if (!Array.isArray(items)) return [];
+    const nowMs = Date.now();
+    const maxAgeMs = 8 * 60 * 60 * 1000; // 8 hours (single shift)
+    const todayIso = new Date(nowMs).toDateString();
+    return items.filter((item: any) => {
+      if (!item || typeof item !== "object" || !item.reference || !item.quantity) return false;
+      if (!item.scannedAt) return false;
+      const parsedMs = Date.parse(item.scannedAt);
+      if (!Number.isFinite(parsedMs)) return false;
+      if (nowMs - parsedMs > maxAgeMs || nowMs - parsedMs < -60_000) return false;
+      if (new Date(parsedMs).toDateString() !== todayIso) return false;
+      return true;
+    });
+  };
+
+  // Purge legacy permanent localStorage draft keys that previously caused multi-day ghost records across shifts
+  useEffect(() => {
+    try {
+      localStorage.removeItem("op_pegadas_batch");
+      localStorage.removeItem("op_invoice");
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith("op_truck_draft_")) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch (e) {}
+  }, []);
+
+  // Session-scoped Invoice Input (Used only for INTAKE mode; never persists across browser restarts or shifts)
   const [invoiceNumber, setInvoiceNumber] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem("op_invoice");
+      const saved = sessionStorage.getItem(invoiceSessionKey);
       if (saved && !saved.startsWith("INV-20") && !saved.startsWith("INV-")) {
         return saved.trim().toUpperCase();
       }
@@ -91,7 +125,7 @@ export default function OperatorWorkspace({
   // Operation Mode: INTAKE (New Truck) vs TRANSFER (Pegadas) vs RETURN (S2=>S1) vs RETURN_S3 (S3=>Unwrapped S2) vs INCOMPLETA
   const [opMode, setOpMode] = useState<"INTAKE" | "TRANSFER" | "RETURN" | "RETURN_S3" | "INCOMPLETA">(() => {
     try {
-      const saved = localStorage.getItem("op_selected_mode");
+      const saved = sessionStorage.getItem("epp_op_selected_mode") || localStorage.getItem("op_selected_mode");
       if (saved === "INTAKE" || saved === "TRANSFER" || saved === "RETURN" || saved === "RETURN_S3" || saved === "INCOMPLETA") {
         return saved;
       }
@@ -101,31 +135,35 @@ export default function OperatorWorkspace({
 
   useEffect(() => {
     try {
-      localStorage.setItem("op_selected_mode", opMode);
+      sessionStorage.setItem("epp_op_selected_mode", opMode);
     } catch (e) {}
   }, [opMode]);
 
   // Local optimistic pending invoice for instant (0ms) UI updates during rapid scanning (INTAKE mode)
   const [localPendingInvoice, setLocalPendingInvoice] = useState<ReceivingInvoice | null>(null);
 
-  // Pegadas Batch State (Staged items for Pegadas Transfer S1 -> S2 without invoice)
+  // Pegadas Batch State (User + session scoped; auto-purges any item older than 8h or from a previous day)
   const [pegadasBatch, setPegadasBatch] = useState<ScannedTransferItem[]>(() => {
     try {
-      const saved = localStorage.getItem("op_pegadas_batch");
-      return saved ? JSON.parse(saved) : [];
+      const saved = sessionStorage.getItem(pegadasSessionKey);
+      return saved ? filterFreshShiftBatch(JSON.parse(saved)) : [];
     } catch (e) {
       return [];
     }
   });
 
-  // Sync Pegadas Batch to localStorage
+  // Sync Pegadas Batch to per-user sessionStorage (removes key cleanly when empty)
   useEffect(() => {
     try {
-      localStorage.setItem("op_pegadas_batch", JSON.stringify(pegadasBatch));
+      if (pegadasBatch.length > 0) {
+        sessionStorage.setItem(pegadasSessionKey, JSON.stringify(pegadasBatch));
+      } else {
+        sessionStorage.removeItem(pegadasSessionKey);
+      }
     } catch (e) {
       console.error(e);
     }
-  }, [pegadasBatch]);
+  }, [pegadasBatch, pegadasSessionKey]);
 
   // Scan Inputs (Cleared after every successful box)
   const [referenceCode, setReferenceCode] = useState("");
@@ -361,13 +399,17 @@ export default function OperatorWorkspace({
   }, [references]);
   const lowStockCount = lowStockReferences.length;
 
-  // Sync Invoice to localStorage (preserve session across refreshes)
+  // Sync Invoice to per-user sessionStorage (preserve within current tab session only)
   useEffect(() => {
-    const clean = invoiceNumber.trim().toUpperCase();
-    if (clean) {
-      localStorage.setItem("op_invoice", clean);
-    }
-  }, [invoiceNumber]);
+    try {
+      const clean = invoiceNumber.trim().toUpperCase();
+      if (clean) {
+        sessionStorage.setItem(invoiceSessionKey, clean);
+      } else {
+        sessionStorage.removeItem(invoiceSessionKey);
+      }
+    } catch (e) {}
+  }, [invoiceNumber, invoiceSessionKey]);
 
   // Audio Feedbacks for blind shopfloor scanning
   const playBeep = (frequency: number, duration: number, type: OscillatorType = "sine") => {
@@ -1139,9 +1181,6 @@ export default function OperatorWorkspace({
         };
 
         setLocalPendingInvoice(updatedInvoice);
-        try {
-          localStorage.setItem(`op_truck_draft_${cleanInvoice}`, JSON.stringify(updatedInvoice));
-        } catch (e) {}
 
         if (onSavePendingInvoice) {
           await onSavePendingInvoice(updatedInvoice);
@@ -1329,6 +1368,9 @@ export default function OperatorWorkspace({
       }
       playSuccessBeep();
 
+      const approvedInvNumber = activePendingInvoice.invoiceNumber;
+      const approvedTotalBoxes = activePendingInvoice.totalBoxes;
+      const approvedTotalQuantity = activePendingInvoice.totalQuantity;
       const s1Items = activePendingInvoice.items.filter(it => it.destinationStock === "Stock 1" || !it.destinationStock);
       const s2Items = activePendingInvoice.items.filter(it => it.destinationStock === "Stock 2");
       const s3Items = activePendingInvoice.items.filter(it => it.destinationStock === "Stock 3");
@@ -1336,17 +1378,31 @@ export default function OperatorWorkspace({
       const s2Qty = s2Items.reduce((acc, it) => acc + it.quantity, 0);
       const s3Qty = s3Items.reduce((acc, it) => acc + it.quantity, 0);
 
+      // Clear committed invoice draft IMMEDIATELY before showing confirmation modal
+      // so closing/refreshing the browser while the modal is open can NEVER resurrect it
+      setInvoiceNumber("");
+      try {
+        sessionStorage.removeItem(invoiceSessionKey);
+        localStorage.removeItem("op_invoice");
+      } catch (e) {}
+      setLocalPendingInvoice(null);
+      setReferenceCode("");
+      setQuantity("");
+      setActualQuantity("");
+      setIsEditMode(false);
+      setEditingItemId(null);
+
       await Swal.fire({
         icon: "success",
         title: "INVOICE VALIDATED & COMMITTED",
         html: `
           <div style="font-family: monospace; font-size: 13px; text-align: left; padding: 12px; background: #f8fafc; border-radius: 8px; border: 1px solid #e2e8f0; line-height: 1.6;">
-            <p><strong>Invoice Number:</strong> <span style="color: #2563eb;">${activePendingInvoice.invoiceNumber}</span></p>
-            <p><strong>Total Boxes:</strong> ${activePendingInvoice.totalBoxes} boxes</p>
+            <p><strong>Invoice Number:</strong> <span style="color: #2563eb;">${approvedInvNumber}</span></p>
+            <p><strong>Total Boxes:</strong> ${approvedTotalBoxes} boxes</p>
             ${s1Qty > 0 ? `<p><strong>Stock 1 (Mallas Not Touched):</strong> <strong style="color: #059669;">+${s1Qty.toLocaleString()} PCS</strong></p>` : ''}
             ${s2Qty > 0 ? `<p><strong>Stock 2 (Production WIP):</strong> <strong style="color: #4f46e5;">+${s2Qty.toLocaleString()} PCS</strong></p>` : ''}
             ${s3Qty > 0 ? `<p><strong>Stock 3 (Steering Wheels):</strong> <strong style="color: #d97706;">+${s3Qty.toLocaleString()} PCS</strong></p>` : ''}
-            <p><strong>Total Added:</strong> <strong style="color: #0f172a;">${activePendingInvoice.totalQuantity.toLocaleString()} PCS</strong></p>
+            <p><strong>Total Added:</strong> <strong style="color: #0f172a;">${approvedTotalQuantity.toLocaleString()} PCS</strong></p>
             <p><strong>Status:</strong> <span style="color: #059669; font-weight: bold; background: #ecfdf5; padding: 2px 6px; border-radius: 4px;">APPROVED &bull; COMMITTED</span></p>
           </div>
           <p style="margin-top: 12px; font-size: 12px; color: #64748b;">All scanned records have been committed to their respective stocks in real-time.</p>
@@ -1355,20 +1411,12 @@ export default function OperatorWorkspace({
         confirmButtonText: "Done &bull; Next Invoice"
       });
 
-      setInvoiceNumber("");
-      localStorage.removeItem("op_invoice");
-      setLocalPendingInvoice(null);
-      setReferenceCode("");
-      setQuantity("");
-      setActualQuantity("");
-      setIsEditMode(false);
-      setEditingItemId(null);
       const breakdownParts: string[] = [];
       if (s1Qty > 0) breakdownParts.push(`${s1Qty} PCS ➔ Stock 1`);
       if (s2Qty > 0) breakdownParts.push(`${s2Qty} PCS ➔ Stock 2`);
       if (s3Qty > 0) breakdownParts.push(`${s3Qty} PCS ➔ Stock 3`);
-      const breakdownStr = breakdownParts.length > 0 ? breakdownParts.join(", ") : `${activePendingInvoice.totalQuantity} PCS`;
-      setSuccessMsg(`Invoice ${activePendingInvoice.invoiceNumber} validated (${breakdownStr}). Ready for next invoice.`);
+      const breakdownStr = breakdownParts.length > 0 ? breakdownParts.join(", ") : `${approvedTotalQuantity} PCS`;
+      setSuccessMsg(`Invoice ${approvedInvNumber} validated (${breakdownStr}). Ready for next invoice.`);
       setTimeout(() => invoiceRef.current?.focus(), 50);
 
     } catch (err: any) {
@@ -1407,7 +1455,10 @@ export default function OperatorWorkspace({
       playScanBeep();
       setLocalPendingInvoice(null);
       setInvoiceNumber("");
-      localStorage.removeItem("op_invoice");
+      try {
+        sessionStorage.removeItem(invoiceSessionKey);
+        localStorage.removeItem("op_invoice");
+      } catch (e) {}
       setReferenceCode("");
       setQuantity("");
       setActualQuantity("");
@@ -1890,7 +1941,10 @@ export default function OperatorWorkspace({
     setCancellingPegadas(true);
     try {
       setPegadasBatch([]);
-      localStorage.removeItem("op_pegadas_batch");
+      try {
+        sessionStorage.removeItem(pegadasSessionKey);
+        localStorage.removeItem("op_pegadas_batch");
+      } catch (e) {}
       setReferenceCode("");
       setQuantity("");
       setIsPegadasEditMode(false);
@@ -1929,6 +1983,20 @@ export default function OperatorWorkspace({
       const totalPcs = pegadasBatch.reduce((sum, item) => sum + item.quantity, 0);
       const totalRecords = pegadasBatch.length;
 
+      // CRITICAL: Clear staged Pegadas batch IMMEDIATELY after commit (BEFORE awaiting Swal)
+      // so closing, refreshing, or navigating away while the popup is open can NEVER leave
+      // an already-committed record stuck in storage to reappear days later!
+      setPegadasBatch([]);
+      try {
+        sessionStorage.removeItem(pegadasSessionKey);
+        localStorage.removeItem("op_pegadas_batch");
+      } catch (e) {}
+      setReferenceCode("");
+      setQuantity("");
+      setActualQuantity("");
+      setIsPegadasEditMode(false);
+      setEditingPegadasItemId(null);
+
       await Swal.fire({
         icon: "success",
         title: "PEGADAS TRANSFER VALIDATED & COMMITTED",
@@ -1945,13 +2013,6 @@ export default function OperatorWorkspace({
         confirmButtonText: "Done &bull; Continue Scanning"
       });
 
-      setPegadasBatch([]);
-      localStorage.removeItem("op_pegadas_batch");
-      setReferenceCode("");
-      setQuantity("");
-      setActualQuantity("");
-      setIsPegadasEditMode(false);
-      setEditingPegadasItemId(null);
       setSuccessMsg(`Pegadas Transfer Validated: ${totalPcs} PCS successfully moved from Stock 1 to Stock 2.`);
       setTimeout(() => referenceRef.current?.focus(), 50);
 
@@ -1997,7 +2058,10 @@ export default function OperatorWorkspace({
     returnRequestIdRef.current = `ret-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     if (opMode === "INTAKE" || opMode === "INCOMPLETA") {
       setInvoiceNumber("");
-      localStorage.removeItem("op_invoice");
+      try {
+        sessionStorage.removeItem(invoiceSessionKey);
+        localStorage.removeItem("op_invoice");
+      } catch (e) {}
       setLocalPendingInvoice(null);
     }
     setErrorMsg("");
@@ -3365,8 +3429,12 @@ export default function OperatorWorkspace({
                             </div>
                             <div className="flex items-center gap-2 text-[10px] text-slate-400 font-mono mt-0.5">
                               <span>Scanned: {item.scannedAt ? formatSystemTime(item.scannedAt) : "Just now"}</span>
-                              <span>&bull;</span>
-                              <span className="text-slate-600 font-semibold">Available S1: {currentRefData?.stock1 ?? "—"} pcs</span>
+                              {currentUser.role !== "operator" && (
+                                <>
+                                  <span>&bull;</span>
+                                  <span className="text-slate-600 font-semibold">Available S1: {currentRefData?.stock1 ?? "—"} pcs</span>
+                                </>
+                              )}
                             </div>
                           </div>
                         )}
